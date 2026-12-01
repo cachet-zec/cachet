@@ -861,7 +861,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "Blocks per page (1-100, default 25).",
+            "description": "Blocks per page (1-100, default 25). A page also ends once it holds\nabout 4 MiB of transactions, never before its first block: read the\nlast height returned, not this number, to know where to go on.",
             "required": false,
             "schema": {
               "type": ["integer", "null"],
@@ -1118,8 +1118,18 @@
               }
             }
           },
+          "413": {
+            "description": "The body is larger than any valid bundle (320 KiB)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "429": {
-            "description": "This client's upload budget for the minute is spent, or the pending-upload pool is at capacity",
+            "description": "This client's upload budget for the minute or its byte budget for the half hour is spent, or the pending-upload pool is at capacity",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1256,6 +1266,16 @@
           },
           "400": {
             "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than any transaction this relay carries (256 KiB)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1634,6 +1654,16 @@
           },
           "409": {
             "description": "Not open: taken, closed or expired",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "This instance is verifying as many swap proofs as it can at once (type `busy`): retry in a few seconds",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2264,12 +2294,13 @@
           },
           "external_url": {
             "type": ["string", "null"],
-            "description": "Optional issuer link.",
-            "example": "https://example.com"
+            "description": "Optional issuer link, http(s), ≤ 2048 bytes.",
+            "example": "https://example.com",
+            "maxLength": 2048
           },
           "image_data_uri": {
             "type": ["string", "null"],
-            "description": "Embedded image as a base64 data URI (png/jpeg/webp/gif, ≤ ~400 KB)."
+            "description": "Embedded image as a base64 data URI (png/jpeg/webp/gif, ≤ 256,000\nbytes, prefix included)."
           },
           "name": {
             "type": "string",

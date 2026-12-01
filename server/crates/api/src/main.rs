@@ -103,6 +103,18 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(node_url = %config.node_url, network = %config.network_label, "using OrchardZSA backend");
             let mut backend = OrchardZsaBackend::new(config.clone())?;
 
+            // Memory for the block page cache that wallet scans read from:
+            // CACHET_BLOCK_CACHE_MB, in MiB (default 96; 0 caches nothing).
+            // Past it the oldest blocks are dropped first and the warm-up
+            // stops, so the cache never grows with the chain.
+            if let Ok(value) = std::env::var("CACHET_BLOCK_CACHE_MB") {
+                let megabytes: usize = value.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("CACHET_BLOCK_CACHE_MB must be a whole number of MiB")
+                })?;
+                backend = backend.with_block_cache_budget(megabytes.saturating_mul(1024 * 1024));
+                tracing::info!(megabytes, "block page cache budget set");
+            }
+
             // Testnet birthday defaulting: without an explicit start
             // height, begin at the current tip — earlier history cannot
             // contain a fresh issuer's notes. Pin CACHET_SCAN_START_HEIGHT
@@ -176,8 +188,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
                 // Keep the block page cache hot too: the first pass walks
-                // the chain, later passes only fetch new blocks — first-
-                // visitor wallet scans become as fast as repeat ones. And
+                // the chain down from the tip, as far as the cache's memory
+                // budget goes, later passes mostly fetch new blocks —
+                // first-visitor wallet scans become as fast as repeat ones. And
                 // the chain-anchored bundle GC: the open uploader's abuse
                 // bound. Referenced = every envelope hash in the
                 // description journal (which the sync keeps fresh, and

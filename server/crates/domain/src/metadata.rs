@@ -29,6 +29,9 @@ pub const MAX_LONG_DESCRIPTION_BYTES: usize = 4_096;
 /// and modest asset-page images, and a bound on what one upload can cost
 /// the operator's disk.
 pub const MAX_IMAGE_DATA_URI_BYTES: usize = 256_000;
+/// Maximum external URL length in bytes: the de facto ceiling browsers and
+/// servers agree on. A link is a pointer, not a place to store content.
+pub const MAX_EXTERNAL_URL_BYTES: usize = 2_048;
 
 /// Image mime types the registry accepts. SVG is deliberately excluded:
 /// it can embed scripts and the console renders these images.
@@ -99,6 +102,11 @@ impl MetadataBundle {
             }
         }
         if let Some(url) = &external_url {
+            if url.len() > MAX_EXTERNAL_URL_BYTES {
+                return Err(DomainError::InvalidMetadata {
+                    reason: "external_url exceeds 2048 bytes",
+                });
+            }
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(DomainError::InvalidMetadata {
                     reason: "external_url must be http(s)",
@@ -193,9 +201,20 @@ impl ChainDescription {
 
     /// Try to read a chain description as a v1 metadata envelope. Plain
     /// free-text descriptions (or foreign formats) return `None`.
+    ///
+    /// The hash must be written exactly as [`Self::compose`] writes it: 64
+    /// lowercase hex characters. A description that merely looks like an
+    /// envelope (uppercase hex, or text where the hash goes) is never shown
+    /// as sealed, and the hash of one that is reads the same wherever it is
+    /// compared as text: in the console, in image paths, in links.
     pub fn parse(description: &str) -> Option<Self> {
         let envelope: Self = serde_json::from_str(description).ok()?;
-        (envelope.v == 1 && envelope.sha256.len() == 64).then_some(envelope)
+        let canonical_hash = envelope.sha256.len() == 64
+            && envelope
+                .sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        (envelope.v == 1 && canonical_hash).then_some(envelope)
     }
 }
 
@@ -215,6 +234,34 @@ mod tests {
     #[test]
     fn plain_text_descriptions_are_not_envelopes() {
         assert!(ChainDescription::parse("just a plain description").is_none());
+    }
+
+    #[test]
+    fn only_a_lowercase_hex_hash_makes_a_sealed_envelope() {
+        let envelope = |sha256: &str| format!(r#"{{"v":1,"name":"X","sha256":"{sha256}"}}"#);
+        assert!(ChainDescription::parse(&envelope(&"ab".repeat(32))).is_some());
+        assert!(ChainDescription::parse(&envelope(&"AB".repeat(32))).is_none());
+        assert!(ChainDescription::parse(&envelope(&"zz".repeat(32))).is_none());
+        assert!(ChainDescription::parse(&envelope(&"ab".repeat(31))).is_none());
+        // 64 bytes, not 64 characters: no multi-byte character slips in.
+        let sixty_four_bytes = format!("{}é", "a".repeat(62));
+        assert_eq!(sixty_four_bytes.len(), 64);
+        assert!(ChainDescription::parse(&envelope(&sixty_four_bytes)).is_none());
+    }
+
+    #[test]
+    fn bundle_refuses_an_external_url_over_the_ceiling() {
+        let url = |length: usize| {
+            let prefix = "https://example.com/";
+            Some(format!("{prefix}{}", "a".repeat(length - prefix.len())))
+        };
+        assert!(MetadataBundle::new("X", None, None, url(MAX_EXTERNAL_URL_BYTES)).is_ok());
+        assert_eq!(
+            MetadataBundle::new("X", None, None, url(MAX_EXTERNAL_URL_BYTES + 1)),
+            Err(DomainError::InvalidMetadata {
+                reason: "external_url exceeds 2048 bytes"
+            })
+        );
     }
 
     #[test]

@@ -38,6 +38,7 @@ fn admin_app() -> Router {
         trust_proxy: false,
         mints_paused: false,
         relay_breaker: None,
+        proof_checks: None,
     })
 }
 
@@ -61,6 +62,7 @@ fn breaker_app(threshold: u32) -> Router {
         trust_proxy: true,
         mints_paused: false,
         relay_breaker: Some((threshold, 600)),
+        proof_checks: None,
     })
 }
 
@@ -490,6 +492,97 @@ async fn unknown_metadata_hash_is_404_and_bad_image_rejected() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// The largest bundle the domain accepts fits the upload's body cap, even
+/// with its text JSON-escaped; a body past the cap is refused with a
+/// problem document before it is parsed.
+#[tokio::test]
+async fn the_upload_body_cap_holds_the_largest_bundle_and_nothing_much_larger() {
+    let app = app();
+    let prefix = "data:image/png;base64,";
+    let png_head = "iVBORw0KGgo";
+    let image = format!(
+        "{prefix}{png_head}{}",
+        "A".repeat(
+            cachet_domain::metadata::MAX_IMAGE_DATA_URI_BYTES - prefix.len() - png_head.len()
+        )
+    );
+    // Quotes are escaped on the wire: twice the bytes.
+    let description = "\"".repeat(cachet_domain::metadata::MAX_LONG_DESCRIPTION_BYTES);
+    let link = format!("https://example.com/{}", "a".repeat(2_048 - 20));
+    let largest = json!({
+        "name": "N".repeat(cachet_domain::metadata::MAX_NAME_BYTES),
+        "description": description,
+        "image_data_uri": image,
+        "external_url": link,
+    });
+    assert!(largest.to_string().len() < cachet_api::METADATA_BODY_LIMIT_BYTES);
+    let (status, _) = send(&app, post_json("/api/v1/metadata", largest)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = send(
+        &app,
+        post_json(
+            "/api/v1/metadata",
+            json!({"name": "X", "description": "x".repeat(cachet_api::METADATA_BODY_LIMIT_BYTES)}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body["type"],
+        "https://cachetzec.com/problems/payload-too-large"
+    );
+
+    // A link past its own cap is a validation error.
+    let (status, _) = send(
+        &app,
+        post_json(
+            "/api/v1/metadata",
+            json!({"name": "X", "external_url": format!("https://example.com/{}", "a".repeat(2_048))}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A name the 512-byte envelope cannot carry is refused before anything is
+/// stored: no orphan bundle is left behind the 400.
+#[tokio::test]
+async fn an_upload_whose_envelope_cannot_be_composed_stores_nothing() {
+    use sha2::Digest;
+    let app = app();
+    // 120 bytes of name, six bytes each once JSON-escaped in the envelope.
+    let name = "\u{1}".repeat(120);
+    let bundle = cachet_domain::MetadataBundle::new(name.clone(), None, None, None).unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(bundle.to_canonical_bytes()));
+    let (status, body) = send(&app, post_json("/api/v1/metadata", json!({ "name": name }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["detail"].as_str().unwrap().contains("512 bytes"));
+    let (status, _) = send(
+        &app,
+        Request::get(format!("/api/v1/metadata/{sha256}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nothing was stored");
+}
+
+/// What an upload adds to the store counts toward the orphan pool at once,
+/// not only after the collector's next pass.
+#[tokio::test]
+async fn an_upload_counts_toward_the_orphan_pool_at_once() {
+    let app = app();
+    let before = cachet_api::ORPHAN_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let name = format!("Orphan gauge {}", "o".repeat(64));
+    let bundle = cachet_domain::MetadataBundle::new(name.clone(), None, None, None).unwrap();
+    let (status, _) = send(&app, post_json("/api/v1/metadata", json!({ "name": name }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    // Other tests upload too, never take away: at least this bundle.
+    let after = cachet_api::ORPHAN_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(after >= before + bundle.to_canonical_bytes().len() as u64);
+}
+
 #[tokio::test]
 async fn wallet_balances_track_the_lifecycle() {
     let app = app();
@@ -870,12 +963,13 @@ async fn relays_the_node_refuses_never_trip_the_breaker() {
     assert_eq!(status, StatusCode::ACCEPTED, "a real relay still lands");
 }
 
-/// One client lands its share of the window (half the threshold) and no
-/// more: alone it never reaches the threshold, and past its share it is
-/// the only one refused.
+/// One client lands its share of the window (an eighth of the threshold)
+/// and no more: alone it never reaches the threshold, and past its share
+/// it is the only one refused.
 #[tokio::test]
 async fn one_client_alone_never_trips_the_breaker() {
-    let app = breaker_app(6);
+    // A share of three.
+    let app = breaker_app(24);
     for _ in 0..3 {
         let (status, _) = send(&app, relay_from(1, LANDING_TX_HEX)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "within its share");
@@ -914,6 +1008,60 @@ async fn relays_queued_when_the_breaker_trips_are_refused() {
     let count = |wanted| statuses.iter().filter(|status| **status == wanted).count();
     assert_eq!(count(StatusCode::ACCEPTED), 4, "{statuses:?}");
     assert_eq!(count(StatusCode::SERVICE_UNAVAILABLE), 4, "{statuses:?}");
+}
+
+/// A client that hangs up once its relay has its turn does not take the
+/// relay with it: the relay is mined, counted by the breaker and kept in
+/// the client's share all the same.
+#[tokio::test]
+async fn a_relay_still_counts_when_its_client_hangs_up() {
+    // A threshold of one: the second relay landed trips the breaker.
+    let app = breaker_app(1);
+    let mut hung_up = Box::pin(send(&app, relay_from(1, LANDING_TX_HEX)));
+    // Polled once, the handler takes its turn, hands the relay to its own
+    // task and waits for it; then the client is gone.
+    let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(hung_up.as_mut().poll(cx))).await;
+    assert!(polled.is_pending(), "the relay is under way");
+    drop(hung_up);
+
+    // The next relay waits for that one's turn to end. The abandoned relay
+    // landed and was counted, so this one, the second, trips the breaker
+    // (and lands, like every relay that trips it)...
+    let (status, _) = send(&app, relay_from(2, LANDING_TX_HEX)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // ...and the instance is paused.
+    let (status, body) = send(&app, relay_from(3, LANDING_TX_HEX)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["type"], "https://cachetzec.com/problems/mints-paused");
+}
+
+/// The relay takes a body the size of the largest transaction it carries,
+/// not a megabyte: past its cap it answers 413 with a problem document.
+#[tokio::test]
+async fn an_oversized_relay_body_is_refused_with_a_problem_document() {
+    let app = read_only_app();
+    let oversized = "00".repeat(cachet_api::RELAY_BODY_LIMIT_BYTES / 2 + 1);
+    let (status, body) = send(
+        &app,
+        post_json("/api/v1/relay", json!({ "tx_hex": oversized })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body["type"],
+        "https://cachetzec.com/problems/payload-too-large"
+    );
+    assert!(body["detail"].as_str().unwrap().contains("262144 bytes"));
+
+    // A swap-sized transaction is well within it: refused by the node
+    // (this one is not a transaction), not by the size.
+    let swap_sized = "00".repeat(96 * 1024);
+    let (status, _) = send(
+        &app,
+        post_json("/api/v1/relay", json!({ "tx_hex": swap_sized })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 /// The relay budget refuses the eleventh relay of a minute from one
@@ -2121,5 +2269,38 @@ async fn the_swap_board_holds_offers_to_the_chains_recent_roots() {
             .unwrap()
             .contains("anchor is too old"),
         "{problem}"
+    );
+}
+
+/// Proof checks are bounded across every client: with none free, a take is
+/// told to retry (503 `busy`) before any of its proof is looked at.
+#[tokio::test]
+async fn a_take_is_told_to_retry_when_proof_checks_are_at_capacity() {
+    let app = cachet_api::router_with(cachet_api::RouterOptions {
+        proof_checks: Some(0),
+        ..cachet_api::RouterOptions::from_env(
+            Arc::new(InMemoryChain::new()),
+            Some(Arc::new(cachet_index::MemoryMetadataStore::new())),
+            false,
+            None,
+        )
+    });
+    let fixture = cachet_swap::testing::setup();
+    let offer = serde_json::to_string(&fixture.offer).unwrap();
+    let (status, posted) = send(&app, post_json("/api/v1/swaps", json!({"offer": offer}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = posted["id"].as_str().unwrap().to_owned();
+
+    let take = json!({"version": 1, "tx": "00", "maker_action": 0, "alpha": "00"}).to_string();
+    let (status, problem) = send(
+        &app,
+        post_json(&format!("/api/v1/swaps/{id}/take"), json!({"take": take})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["type"], "https://cachetzec.com/problems/busy");
+    assert!(
+        problem["detail"].as_str().unwrap().contains("retry"),
+        "its own message, not the generic 5xx one: {problem}"
     );
 }

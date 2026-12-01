@@ -17,10 +17,21 @@ use crate::{
     SwapFill, SwapRow,
 };
 
+/// What [`MetadataStore::put`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stored {
+    /// SHA-256 of the bytes: the key they are stored under.
+    pub sha256: [u8; 32],
+    /// The store did not hold these bytes before this call: it now holds
+    /// that many more. `false` for bytes stored already (or concurrently).
+    pub added: bool,
+}
+
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
-    /// Store `bytes` and return their SHA-256 (idempotent by construction).
-    async fn put(&self, bytes: Vec<u8>) -> Result<[u8; 32], IndexError>;
+    /// Store `bytes` and return their SHA-256 (idempotent by construction),
+    /// with whether this call is the one that added them.
+    async fn put(&self, bytes: Vec<u8>) -> Result<Stored, IndexError>;
 
     /// Fetch the bytes for a hash, if present.
     async fn get(&self, sha256: [u8; 32]) -> Result<Option<Vec<u8>>, IndexError>;
@@ -265,9 +276,9 @@ pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
 
 #[async_trait]
 impl MetadataStore for AssetIndex {
-    async fn put(&self, bytes: Vec<u8>) -> Result<[u8; 32], IndexError> {
+    async fn put(&self, bytes: Vec<u8>) -> Result<Stored, IndexError> {
         let sha256 = hash_bytes(&bytes);
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO metadata_bundles (sha256, bytes, has_image) VALUES ($1, $2, $3)
              ON CONFLICT (sha256) DO NOTHING",
         )
@@ -276,8 +287,12 @@ impl MetadataStore for AssetIndex {
         // Tested once, here, so no listing ever reads the bytes to ask.
         .bind(has_embedded_image(&bytes))
         .execute(self.pool())
-        .await?;
-        Ok(sha256)
+        .await?
+        .rows_affected();
+        Ok(Stored {
+            sha256,
+            added: inserted > 0,
+        })
     }
 
     async fn get(&self, sha256: [u8; 32]) -> Result<Option<Vec<u8>>, IndexError> {
@@ -617,13 +632,17 @@ impl MemoryMetadataStore {
 
 #[async_trait]
 impl MetadataStore for MemoryMetadataStore {
-    async fn put(&self, bytes: Vec<u8>) -> Result<[u8; 32], IndexError> {
+    async fn put(&self, bytes: Vec<u8>) -> Result<Stored, IndexError> {
         let sha256 = hash_bytes(&bytes);
-        self.bundles
+        let previous = self
+            .bundles
             .lock()
             .expect("metadata store lock poisoned")
             .insert(sha256, bytes);
-        Ok(sha256)
+        Ok(Stored {
+            sha256,
+            added: previous.is_none(),
+        })
     }
 
     async fn get(&self, sha256: [u8; 32]) -> Result<Option<Vec<u8>>, IndexError> {
@@ -921,16 +940,21 @@ mod tests {
     #[tokio::test]
     async fn memory_store_round_trips_by_hash() {
         let store = MemoryMetadataStore::new();
-        let sha256 = store.put(b"hello".to_vec()).await.unwrap();
-        assert_eq!(sha256, hash_bytes(b"hello"));
-        assert_eq!(store.get(sha256).await.unwrap().unwrap(), b"hello");
+        let stored = store.put(b"hello".to_vec()).await.unwrap();
+        assert_eq!(stored.sha256, hash_bytes(b"hello"));
+        assert!(stored.added, "new bytes");
+        assert_eq!(store.get(stored.sha256).await.unwrap().unwrap(), b"hello");
         assert!(store.get([0; 32]).await.unwrap().is_none());
+        // The same bytes again: same key, nothing added.
+        let again = store.put(b"hello".to_vec()).await.unwrap();
+        assert_eq!(again.sha256, stored.sha256);
+        assert!(!again.added, "already held");
     }
 
     #[tokio::test]
     async fn delete_forgets_the_bytes_but_not_the_moderation() {
         let store = MemoryMetadataStore::new();
-        let sha256 = store.put(b"gone".to_vec()).await.unwrap();
+        let sha256 = store.put(b"gone".to_vec()).await.unwrap().sha256;
         store
             .moderation_hide(ModerationKind::Bundle, &sha256, Some("purged"))
             .await

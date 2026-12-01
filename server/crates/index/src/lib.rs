@@ -15,7 +15,7 @@
 
 pub mod metadata;
 
-pub use metadata::{MemoryMetadataStore, MetadataStore};
+pub use metadata::{MemoryMetadataStore, MetadataStore, Stored};
 
 use cachet_domain::{
     AssetEvent, AssetEventKind, AssetId, AssetListPage, AssetListQuery, AssetSummary, ListingOrder,

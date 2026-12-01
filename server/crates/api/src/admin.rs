@@ -125,7 +125,8 @@ fn parse_request(
     if key.len() != expected {
         return Err(ApiError::Validation(
             cachet_domain::DomainError::InvalidMetadata {
-                reason: "key has the wrong length for this kind (32 bytes for bundle and                          description, 33 for an issuer key)",
+                reason: "key has the wrong length for this kind (32 bytes for bundle and \
+                         description, 33 for an issuer key)",
             },
         ));
     }

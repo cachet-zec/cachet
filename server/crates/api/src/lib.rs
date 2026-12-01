@@ -9,7 +9,7 @@ pub mod client_key;
 pub mod dto;
 pub mod error;
 mod routes;
-pub use routes::health;
+pub use routes::{METADATA_BODY_LIMIT_BYTES, RELAY_BODY_LIMIT_BYTES, health};
 
 /// Mount the liveness probe on an already-built router. Kept out of
 /// [`router`] so the binary can add it OUTSIDE the rate-limit layer (a
@@ -65,6 +65,10 @@ pub struct AppState {
     /// each reads the pause again when its turn comes: a queue that formed
     /// before the breaker tripped is refused, not mined.
     pub relay_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Swap proofs verified at once, across every client: a take past them
+    /// answers 503 "busy" instead of waiting for a core (see
+    /// [`RouterOptions::proof_checks`]).
+    pub proof_checks: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -117,6 +121,10 @@ pub struct RouterOptions {
     /// Circuit breaker as (relays per five minutes, pause seconds);
     /// `None` reads the environment.
     pub relay_breaker: Option<(u32, u64)>,
+    /// Swap proofs verified at once. `None`: half the cores the process
+    /// may use, at least one, so takes never hold every core the API
+    /// answers on. `Some(0)` refuses every take as busy (for tests).
+    pub proof_checks: Option<usize>,
 }
 
 impl RouterOptions {
@@ -137,6 +145,7 @@ impl RouterOptions {
             trust_proxy: client_key::ClientLimits::trust_proxy_from_env(),
             mints_paused: false,
             relay_breaker: None,
+            proof_checks: None,
         }
     }
 }
@@ -166,10 +175,15 @@ fn accepted_admin_token(configured: Option<String>) -> Option<Arc<str>> {
     Some(Arc::from(token.as_str()))
 }
 
-/// Bytes currently held by bundles that nothing references, updated
-/// by the garbage-collection pass in the binary. When it exceeds
-/// [`routes::ORPHAN_POOL_CAP_BYTES`], uploads answer 429 until the sweep
-/// drains — the hard stop that keeps a botnet from outrunning the GC.
+/// Bytes currently held by bundles that nothing references. Each upload
+/// that adds bytes to the store adds them here at once, and every
+/// garbage-collection pass in the binary replaces the total with what the
+/// store measures (the same count, `octet_length` of the stored bytes),
+/// which also drops what was swept or got referenced meanwhile. When it
+/// exceeds [`routes::ORPHAN_POOL_CAP_BYTES`], uploads answer 429 until the
+/// sweep drains — the hard stop that keeps a botnet from outrunning the
+/// GC, from the first upload after a restart on (the gauge starts at zero
+/// and used to wait for the first pass, every half minute, to move at all).
 pub static ORPHAN_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// OpenAPI document for the whole API. The TypeScript client in
@@ -346,13 +360,22 @@ pub fn router_with(options: RouterOptions) -> Router {
             None => breaker::Breaker::from_env(),
         }),
         relay_turn: Arc::new(tokio::sync::Mutex::new(())),
+        proof_checks: Arc::new(tokio::sync::Semaphore::new(
+            options.proof_checks.unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+            }),
+        )),
     };
     Router::new()
         .merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", ApiDoc::openapi()))
         .merge(routes::router())
-        // Explicit request-body cap (don't lean on axum's implicit default):
-        // the largest legitimate body is an image bundle (≤400 KB data URI);
-        // 1 MiB leaves headroom and bounds what reaches the tx/JSON parsers.
+        // Explicit request-body cap (don't lean on axum's implicit default)
+        // for every route without a tighter one of its own: the largest of
+        // those bodies is a swap take (≤192 KiB of JSON), so 1 MiB leaves
+        // headroom and bounds what reaches the JSON parsers. The relay and
+        // the metadata upload carry their own, tighter caps
+        // ([`routes::RELAY_BODY_LIMIT_BYTES`],
+        // [`routes::METADATA_BODY_LIMIT_BYTES`]).
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(state)
 }

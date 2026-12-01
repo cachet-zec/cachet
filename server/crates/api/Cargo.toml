@@ -1,6 +1,6 @@
 [package]
 name = "cachet-api"
-description = "HTTP API for Cachet: axum handlers, OpenAPI document, and DTO mapping. Knows cachet-domain and the ChainBackend trait, never the QEDIT forks."
+description = "HTTP API for Cachet: axum handlers, OpenAPI document, and DTO mapping. Knows cachet-domain, the ChainBackend trait and the swap checks; imports the QEDIT forks only through cachet-chain and cachet-swap."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
