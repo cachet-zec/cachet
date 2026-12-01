@@ -37,7 +37,7 @@ rustup target add wasm32-unknown-unknown >/dev/null 2>&1
 VER=$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | grep version | head -1 | cut -d'"' -f2)
 export CARGO_INSTALL_ROOT="$TOOLS"
 [ -x "$TOOLS/bin/wasm-bindgen" ] && "$TOOLS/bin/wasm-bindgen" --version | grep -q "$VER" \
-    || cargo install wasm-bindgen-cli --version "$VER" --quiet
+    || cargo install wasm-bindgen-cli --version "$VER" --locked --quiet
 
 # ---- single-core build (stable, the universal fallback) ----------------
 cargo build --release --target wasm32-unknown-unknown -p cachet-mint-engine
@@ -64,9 +64,14 @@ wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int \
     && mv "$OUT_VERIFY/cachet_verify_engine_bg.wasm.opt" "$OUT_VERIFY/cachet_verify_engine_bg.wasm"
 
 # ---- threaded build (nightly: std rebuilt with atomics) ----------------
-rustup toolchain install nightly --profile minimal >/dev/null 2>&1
-rustup component add rust-src --toolchain nightly >/dev/null 2>&1
-rustup target add wasm32-unknown-unknown --toolchain nightly >/dev/null 2>&1
+# A dated nightly, not "nightly": the threaded engine is built with a
+# rebuilt std, so a floating toolchain gives different bytes from one day
+# to the next and nobody could reproduce the engine a site serves. Bump
+# it deliberately, rebuild, and refresh the manifest in the same commit.
+NIGHTLY="${CACHET_NIGHTLY:-nightly-2026-11-30}"
+rustup toolchain install "$NIGHTLY" --profile minimal >/dev/null 2>&1
+rustup component add rust-src --toolchain "$NIGHTLY" >/dev/null 2>&1
+rustup target add wasm32-unknown-unknown --toolchain "$NIGHTLY" >/dev/null 2>&1
 # RUSTFLAGS overrides .cargo/config.toml, so the nu7 cfg must ride along.
 # The shared/imported memory link args are explicit: without them the
 # linker emits a private memory and wasm-bindgen-rayon dies with
@@ -75,7 +80,7 @@ rustup target add wasm32-unknown-unknown --toolchain nightly >/dev/null 2>&1
 # __wasm_init_tls').
 export CARGO_TARGET_DIR="$REPO/server/target-wasm-mt"
 RUSTFLAGS='--cfg zcash_unstable="nu7" -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=2147483648 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base' \
-    cargo +nightly build -Z build-std=panic_abort,std \
+    cargo +"$NIGHTLY" build -Z build-std=panic_abort,std \
     --release --target wasm32-unknown-unknown -p cachet-mint-engine --features threads
 mkdir -p "$OUT_MT"
 "$TOOLS/bin/wasm-bindgen" --target web --out-dir "$OUT_MT" \

@@ -102,7 +102,7 @@ export class Identity {
 if (Symbol.dispose) Identity.prototype[Symbol.dispose] = Identity.prototype.free;
 
 /**
- * Derive the asset id, description hash and Asset Digest for the browser,
+ * Derive the asset id, description hash and Asset UUID for the browser,
  * as lowercase hex.
  *
  * `issuance_key_hex` is the 66-character ZIP 227 encoding served as an

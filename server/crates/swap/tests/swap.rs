@@ -208,6 +208,65 @@ fn the_maker_refuses_a_take_that_outlives_a_swap_built_now() {
     assert!(sign(&with_expiry(&take_message, 143), 99).is_ok());
 }
 
+/// `take` with the `rk` of its action `from` written over the one of its
+/// action `to`. A taker spending a second note of the maker's one-off
+/// account under the maker's randomizer would send exactly this shape: two
+/// actions under one key, so one signature for both.
+fn with_rk_copied(take: &Take, from: usize, to: usize) -> Take {
+    let mut tx = hex::decode(&take.tx).unwrap();
+    let read = zcash_primitives::transaction::Transaction::read(
+        tx.as_slice(),
+        zcash_protocol::consensus::BranchId::Nu7,
+    )
+    .unwrap();
+    let Some(OrchardBundle::OrchardZSA(bundle)) = read.deref().orchard_bundle() else {
+        panic!("a swap is an OrchardZSA bundle");
+    };
+    let source = <[u8; 32]>::from(bundle.actions()[from].rk());
+    let target = <[u8; 32]>::from(bundle.actions()[to].rk());
+    let at = tx
+        .windows(32)
+        .position(|window| window == target)
+        .expect("the action's key is in the transaction");
+    tx[at..at + 32].copy_from_slice(&source);
+    Take {
+        tx: hex::encode(tx),
+        ..take.clone()
+    }
+}
+
+/// The maker signs for one key: a take with another action under that key
+/// is refused, by the maker and by a registry, before anything is signed or
+/// verified.
+#[test]
+fn one_countersignature_never_authorizes_a_second_spend() {
+    let s = setup();
+    let taker_fvk = FullViewingKey::from(&s.taker_key);
+    let (take_message, _) = take(
+        &s.offer,
+        &s.taker_inputs,
+        address(&s.taker_key),
+        taker_fvk.to_ovk(Scope::External),
+        BlockHeight::from_u32(100),
+        OsRng,
+    )
+    .unwrap();
+    let maker_action = take_message.maker_action as usize;
+    let other = usize::from(maker_action == 0);
+    let doubled = with_rk_copied(&take_message, maker_action, other);
+    let maker_ivk = FullViewingKey::from(&s.maker_main_key).to_ivk(Scope::External);
+    let sign =
+        |take: &Take| countersign(&s.offer, &s.maker_swap_key, &maker_ivk, take, tip(), OsRng);
+    let reason = "another action carries the key the maker signs for";
+    assert_eq!(sign(&doubled), Err(SwapError::Refused(reason)));
+    assert_eq!(
+        cachet_swap::check_take(&s.offer, &doubled),
+        Err(SwapError::Refused(reason))
+    );
+    // The take as built, one action under that key, is signed.
+    assert!(sign(&take_message).is_ok());
+}
+
 #[test]
 fn only_the_maker_can_complete_it() {
     let s = setup();

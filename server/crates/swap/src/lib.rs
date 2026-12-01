@@ -77,6 +77,14 @@ const EXPIRY_DELTA: u32 = 40;
 /// its view of the chain may run a few blocks ahead of the maker's.
 const EXPIRY_MARGIN: u32 = 4;
 
+/// Most actions a take may carry for a registry to check it. A swap is the
+/// maker's note, the taker's notes of one asset and three outputs: 32
+/// actions is a taker paying from some thirty notes, and more than a
+/// registry's take size cap lets through anyway. Past it, a take is
+/// refused before a proof or a signature is verified, since verifying
+/// costs in proportion to the actions.
+pub const MAX_TAKE_ACTIONS: usize = 32;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SwapError {
     #[error("malformed message: {0}")]
@@ -538,8 +546,9 @@ fn zsa_bundle(
 /// Parse a take and check it answers `parts`: a transaction carrying only
 /// an OrchardZSA bundle, built on the offer's anchor, burning nothing,
 /// whose action `maker_action` spends the offered note with
-/// `rk = ak.randomize(alpha)`, under the fixed swap header. Returns it with
-/// the sighash recomputed from the transaction itself.
+/// `rk = ak.randomize(alpha)`, and the only action with that `rk`, under
+/// the fixed swap header. Returns it with the sighash recomputed from the
+/// transaction itself.
 fn read_take(parts: &OfferParts, take: &Take) -> Result<TakeRead, SwapError> {
     if take.version != VERSION {
         return Err(SwapError::Version(take.version));
@@ -576,9 +585,26 @@ fn read_take(parts: &OfferParts, take: &Take) -> Result<TakeRead, SwapError> {
         ));
     }
     let alpha = alpha_from(&take.alpha)?;
-    let expected_rk = SpendValidatingKey::from(parts.fvk.clone()).randomize(&alpha);
-    if <[u8; 32]>::from(&expected_rk) != <[u8; 32]>::from(action.rk()) {
+    let expected_rk =
+        <[u8; 32]>::from(&SpendValidatingKey::from(parts.fvk.clone()).randomize(&alpha));
+    if expected_rk != <[u8; 32]>::from(action.rk()) {
         return Err(SwapError::Refused("alpha does not match that action's key"));
+    }
+    // A spend signature is checked against its action's `rk` and the
+    // sighash, nothing else: the one signature the maker gives would
+    // authorize every action carrying this `rk`. Another one could only be
+    // a spend of another note of the same one-off account, under the same
+    // randomizer (a slot funded twice, or a leftover): the taker would
+    // spend it too, with the maker's single signature.
+    if bundle
+        .actions()
+        .iter()
+        .enumerate()
+        .any(|(index, other)| index != maker_action && <[u8; 32]>::from(other.rk()) == expected_rk)
+    {
+        return Err(SwapError::Refused(
+            "another action carries the key the maker signs for",
+        ));
     }
 
     // Recompute the sighash over a rebuild of the parsed transaction. The
@@ -662,20 +688,17 @@ fn check_expiry(expiry_height: BlockHeight, tip_height: BlockHeight) -> Result<(
 /// but the maker's must carry a valid spend signature. So a take that holds
 /// an offer comes from someone holding real notes on the offer's anchor and
 /// who spent the time to prove the whole swap.
+///
+/// Cheapest first, since a registry runs this for anyone: the size of the
+/// bundle ([`MAX_TAKE_ACTIONS`]), then the signatures (a curve operation or
+/// two each), and the proof last, which costs a registry the most.
 pub fn check_take(offer: &Offer, take: &Take) -> Result<(), SwapError> {
     let parts = decode_offer(offer)?;
     let read = read_take(&parts, take)?;
     let bundle = zsa_bundle(&read.tx)?;
-    bundle
-        .verify_proof(verifying_key())
-        .map_err(|_| SwapError::Refused("the proof does not verify"))?;
-    bundle
-        .binding_validating_key()
-        .verify(
-            &read.sighash,
-            bundle.authorization().binding_signature().sig(),
-        )
-        .map_err(|_| SwapError::Refused("the binding signature does not verify"))?;
+    if bundle.actions().len() > MAX_TAKE_ACTIONS {
+        return Err(SwapError::Refused("more actions than a swap needs"));
+    }
     for (index, action) in bundle.actions().iter().enumerate() {
         if index == read.maker_action {
             continue;
@@ -685,6 +708,16 @@ pub fn check_take(offer: &Offer, take: &Take) -> Result<(), SwapError> {
             .verify(&read.sighash, action.authorization().sig())
             .map_err(|_| SwapError::Refused("a spend of the taker is not signed"))?;
     }
+    bundle
+        .binding_validating_key()
+        .verify(
+            &read.sighash,
+            bundle.authorization().binding_signature().sig(),
+        )
+        .map_err(|_| SwapError::Refused("the binding signature does not verify"))?;
+    bundle
+        .verify_proof(verifying_key())
+        .map_err(|_| SwapError::Refused("the proof does not verify"))?;
     Ok(())
 }
 
