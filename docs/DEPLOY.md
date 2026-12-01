@@ -116,8 +116,14 @@ bash infra/prod/pull-backup.sh root@<ip>
 
 Backups: `server-setup.sh` installs a systemd timer that dumps, once a
 day, the three tables the chain cannot rebuild (metadata bundles,
-resolved descriptions, moderation) into `/opt/cachet/backups`, keeping
-the seven newest dumps. They live on the same disk as the database, so
+resolved descriptions, moderation), plus the persisted mint pause and
+the record of filled swap offers, into `/opt/cachet/backups`, keeping
+the seven newest good dumps. A dump that lacks any of those tables (a
+`pg_dump` that failed mid-pipe) is discarded, the unit fails
+(`systemctl --failed` shows it) and the older dumps stay; `pull-backup.sh`
+also refuses a dump without the bundle table. Re-run `server-setup.sh`
+(idempotent) on an existing host to install this version of the job.
+They live on the same disk as the database, so
 `pull-backup.sh` is the copy that survives the machine: run it from a
 laptop or a scheduled task. Everything else the registry holds is
 recomputed from the chain at boot.

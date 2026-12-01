@@ -1,5 +1,10 @@
 # Upstream contribution — QED-it/zebra NU7 protocol-version crash
 
+> **Resolved upstream** by QED-it/zebra#183: the `zsa1` commit CI pins
+> (`f0635ce9`) needs no patch, and neither CI nor docs/SETUP.md applies
+> one any more. Kept as the record of what was found and how. "NU7" here
+> is QEDIT's name for the ZSA activation on their chain, not mainnet NU7.
+
 _Material for an issue + PR on https://github.com/QED-it/zebra (public fork
 of ZcashFoundation/zebra, Apache-2.0/MIT, issues enabled). Verified
 2026-08-29: the pinned commit `2b036fd` is the `zsa-integration-demo` head

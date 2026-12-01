@@ -31,8 +31,10 @@ lockfile is still the tested state, not a starting point.
 - Update a single crate with `cargo update -p <crate>` and check that the
   `server/Cargo.lock` diff moves only what you meant to move.
 - The QEDIT forks themselves are pinned by git rev in
-  `server/Cargo.toml [patch.crates-io]`; bumping a pin is its own PR with the
-  regtest integration suite run against it
+  `server/Cargo.toml [patch.crates-io]`, or vendored at a stated rev with
+  a listed patch (`server/vendor/librustzcash`, `server/vendor/orchard`);
+  bumping a pin or a vendored snapshot is its own PR with the regtest
+  integration suite run against it
   (`cargo test -p cachet-chain --test regtest -- --ignored --test-threads=1`).
 
 ## Local setup

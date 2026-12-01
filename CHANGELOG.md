@@ -6,18 +6,21 @@ All notable changes to Cachet are documented here. The format follows
 
 ## [Unreleased]
 
-### Changed
-
-- The swaps page, redrawn. The board reads like an order book: each side
-  of an offer with its sealed image, amount, name and supply state, the
-  rate between them, the time left. The form picks "you give" among what
-  the wallet holds and "you want" among the registry's names, both with
-  images, and its fields line up. A posted offer shows as such, with its
-  status, until it is filled or cancelled ("Cancel offer" brings the units
-  back to the wallet). A taker sees what it holds of what the offer asks
-  before proving anything, and cannot start a swap it cannot pay.
-
 ### Added
+
+- The issuer beside every name: the key's first and last four hex digits
+  and a small glyph drawn from the rest, in the registry list and
+  gallery, the lookup, the swap pickers, board and summaries, the wallet,
+  the landing and under an asset page's title. ZIP 227 binds a name to an
+  asset id, not to an issuer, and tells wallets not to show a description
+  alone as a name: anyone can seal any name.
+- Names several listed assets carry are flagged on the swaps page ("N
+  assets carry this name: check the issuer"), and posting or taking an
+  offer on one first shows the full asset id and issuer key. Among equal
+  names, the first minted is offered first.
+- `scripts/mirror.py --expect-key`: the snapshot's signature is checked
+  against an operator key obtained out of band (the public instance's is
+  built in), never against the key the same response carries.
 
 - The maker sees the transaction it countersigned, and the block it
   landed in. Its engine reads the id from the taker's transaction (a v6
@@ -47,6 +50,47 @@ All notable changes to Cachet are documented here. The format follows
 
 ### Changed
 
+- Amounts are whole units up to 2,100,000,000,000,000 (the transaction
+  builder's limit per output, see Fixed), checked before anything is
+  proved or moved; an offer's terms are checked before its units go to
+  the swap slot.
+- A shared asset card no longer says "verified in your browser": it says
+  the asset page checks, names a free-text label as such and carries the
+  issuer's fingerprint. A kept asset says its content is as kept by the
+  registry, not re-derived.
+- ZIP 227's current terms: the 64-byte value is the Asset UUID (it was
+  the Asset Digest in earlier drafts; the API field keeps the name
+  `asset_digest`), and Cachet's asset id is the encoding of the Asset
+  Base. The asset page, the registry spec, the README and the verify
+  engine say so.
+- The README says what QEDIT's `Nu7` is (their name for the ZSA
+  activation on their chain, not mainnet NU7, which activated in
+  November 2026 without ZSA), states the protocol boundary as the code
+  has it (the protocol crates import the forks, not `chain` alone), and
+  stops promising that mirroring needs no trust: `mirror.py` checks the
+  snapshot under a pinned key and re-hashes the bundles, the asset pages
+  check the descriptions. The working paper's README carries an errata
+  for v1.6 (mainnet v6, the retargeting roadmap, ZIP 227's display rule).
+- docs/SETUP.md no longer patches Zebra: the protocol-version crash is
+  fixed upstream (QED-it/zebra#183) and CI stopped patching in 0.6.0. The
+  vendored librustzcash README names the rev it holds (`c5c232db`), and
+  ADR-000, ADR-001 and ADR-003 say what has moved on since they were
+  written.
+- The threaded mint engine is built with a dated nightly
+  (`nightly-2026-11-30`, `CACHET_NIGHTLY` to override) and
+  `wasm-bindgen-cli` installs with `--locked`, so a rebuild gives the same
+  engine tomorrow. CI turns Turborepo's own telemetry off
+  (`TURBO_TELEMETRY_DISABLED`), next to Next.js's.
+
+- The swaps page, redrawn. The board reads like an order book: each side
+  of an offer with its sealed image, amount, name and supply state, the
+  rate between them, the time left. The form picks "you give" among what
+  the wallet holds and "you want" among the registry's names, both with
+  images, and its fields line up. A posted offer shows as such, with its
+  status, until it is filled or cancelled ("Cancel offer" brings the units
+  back to the wallet). A taker sees what it holds of what the offer asks
+  before proving anything, and cannot start a swap it cannot pay.
+
 - A seed generated in the page starts its wallet at the current block:
   it can own nothing earlier, so its first scan reads only the blocks
   that follow instead of the whole chain. The page asks the registry for
@@ -62,7 +106,140 @@ All notable changes to Cachet are documented here. The format follows
   spend one of the wallet's notes, and never on issuance. The engines are
   rebuilt.
 
+- Labels read in the body face, in sentence case, without letter-spacing:
+  the testnet tag, the footer's headings, the node readout, the swap
+  board's columns, the reference's section names and the transaction
+  page's captions. The swap page's heading is "Swap board" without the
+  small capitals above it.
+- Meta lines are sentences instead of strings joined by middle dots (the
+  footer's promise, the swap board's testnet notice, the 404, the asset
+  page's hash hints), and links and pagers say their verb without an
+  arrow glued to it.
+- The rest of the console follows: step titles are numbered "1. Issuer
+  identity" rather than "1 · Issuer identity" (mint, swaps, terms), and the
+  engine readout, an asset's history, the swap slots and the operator's
+  lists read as comma-separated lines.
+- Every colour the console draws comes from the theme. White and black
+  overlays are the ink and a new green-leaning `shade`; the card, field,
+  button, popover and lightbox shadows, the card sheen and the landing's
+  glow are named tokens. Nothing changes on screen. The social cards and
+  the app icon keep literal colours, since the image renderer cannot read
+  CSS variables, and the QR code keeps pure black on white for scanners.
+
+### Fixed
+
+- Sending or burning more than 2,100,000,000,000,000 units of an asset in
+  one output, or keeping that much as change, no longer crashes the
+  browser's mint worker: the transaction builder takes output values as
+  ZEC amounts, capped there, while a ZSA note carries any 64-bit amount.
+  The engine and the server wallet refuse it with that reason. The mint
+  engines are rebuilt.
+- A swap is announced, on both sides, only once the chain shows its
+  transaction in a block. The board's "closed" is the taker's word; the
+  maker's page now follows the transaction it countersigned, and says
+  when the offer expired or the countersigned swap can no longer land, so
+  the units can be cancelled back.
+- Backups that failed looked like backups. The daily dump piped
+  `pg_dump` into `gzip` without `pipefail`: a failed dump left a small,
+  valid, empty file, and after a week the rotation had deleted every good
+  one. The job now keeps a dump only once every table is in it, fails the
+  unit otherwise and leaves the older dumps alone; `pull-backup.sh`
+  refuses a dump without the bundle table. It also dumps the persisted
+  mint pause and the record of filled swap offers. Re-run
+  `server-setup.sh` on an existing host to install it.
+- Wallet scans and new wallets cost the QEDIT node less:
+  `GET /api/v1/chain/transactions` and `GET /api/v1/chain/orchard-tree`
+  read the chain tip cached for two seconds instead of asking the node
+  for a block template on every request.
+- Two error messages no longer carry a run of spaces in the middle.
+
+- The server waits for the database it was given, and no longer runs
+  without it. With `CACHET_DATABASE_URL` set, it retries the connection
+  for a minute, then exits so its supervisor restarts it. It used to start
+  in scan-only mode and stay there: after a host reboot the public
+  registry came up three seconds before Postgres, and its listings hung
+  for two and a half days while `/healthz` stayed green. With the variable
+  unset (a developer without Postgres) the scan-only fallback is
+  unchanged. The uptime probe now asks the registry for a listing, and the
+  smoke check gives each request twenty seconds instead of waiting forever.
+- The README's honest-scope note says where ZSA stands: not on mainnet
+  and not part of NU7. Mainnet has had a v6 transaction format since
+  NU6.3 (ZIP 229, Ironwood), but it carries no ZSA bundles; the v6 Cachet
+  builds is the one the withdrawn ZIP 230 specified. SECURITY.md adds
+  that with Orchard sealed since NU6.3, ZSA has to be carried over to the
+  Ironwood pool before a mainnet Cachet exists to retarget.
+- The README's testnet link points to QEDIT's own announcement of the
+  network Cachet runs on (`rpc.test-zsa.org`). It used to point to the
+  forum thread of the community ZSA testnet at `zsa.methyl.cc`, a
+  separate network not run by QEDIT.
+- The landing's registry, steps and notice show without JavaScript. Their
+  scroll entrance hid them from the server-rendered HTML on, so a page
+  whose scripts failed stayed blank below the hero; they now hide only
+  once an inline script has marked the page as scripted.
+- Fields and ghost buttons have an edge you can see: a new
+  `--color-field-edge` holds 3:1 against the ground, the surface and a
+  field's own fill, where the old hairline measured 1.4:1.
+- The "Seal at mint" switch slides its knob with `translate` instead of
+  animating `left` through `transition-all`, and stands still under
+  reduced motion.
+- `deploy.sh` no longer ends with warnings that `POSTGRES_PASSWORD`,
+  `CACHET_SEED_PHRASE` and `CACHET_SNAPSHOT_KEY` are unset: its closing
+  `docker compose ps` now reads `.env.prod` like the `up` before it. The
+  stack always had its secrets; only the check parsed the file without
+  them. DEPLOY.md's operations commands pass `--env-file` the same way.
+
 ### Security
+
+- An asset page shows a name, an image or sealed text only once it
+  derived the asset id from the issuer key and the description. A
+  registry serving no issuer key, or one the engine refuses, gets "cannot
+  be checked", never a check left pending; a description that does not
+  derive the id gets the id and a red warning, nothing it carries. No
+  green badge before the derivation: "metadata verified" on its own used
+  to show, and so did a forged name next to a failed check.
+- The public instance's memory no longer grows with the chain. The block
+  page cache wallet scans read from had no bound and was filled from
+  height 1; it now holds 96 MiB by default (`CACHET_BLOCK_CACHE_MB`, `0`
+  caches nothing), drops the oldest blocks first, and is warmed from the
+  tip down only as far as that budget goes. A page of
+  `GET /api/v1/chain/transactions` also ends at about 4 MiB of
+  transactions (never before its first block), served from the cached
+  blocks without copying them.
+- Request bodies are sized to what each write path carries: the relay
+  takes 256 KiB (a swap, the largest transaction the console builds, is
+  under 200 KiB as hex) and metadata uploads 320 KiB (the largest valid
+  bundle, escapes included), instead of 1 MiB for both. Past the cap both
+  answer `413 payload-too-large` as a problem document. `external_url` is
+  capped at 2,048 bytes.
+- Uploads are bounded in bytes, not only in count: one address uploads at
+  most 16 MiB of bundles per half hour, the collector's grace
+  (`429 upload-budget-spent` past it). What an upload adds counts toward
+  the 512 MiB orphan pool at once, so the cap holds before the
+  collector's first pass after a restart and between passes. An upload
+  whose envelope cannot be composed (a name too long once escaped) is
+  refused before anything is stored, instead of leaving an orphan.
+- One address lands at most an eighth of the breaker's threshold in five
+  minutes (5 of the default 40, was half): three addresses together
+  paused the instance, it now takes nine. A relay still counts when its
+  client hangs up: from its turn on it runs on a task of its own, so a
+  mined relay is always counted by the breaker and kept in the client's
+  share.
+- Swap takes are verified within a budget: at most half the instance's
+  cores check proofs at once, and past that a take answers `503 busy`
+  instead of queueing on every core. A take is checked cheapest first
+  (size, signatures, then the proof), and one with more than 32 actions
+  is refused before anything is verified.
+- One countersignature never authorizes two spends. A take with another
+  action under the key the maker signs for is refused, by the maker's
+  engine and by the board: the maker's one signature would have spent a
+  second note of its swap slot too. The engine also signs only while the
+  slot holds exactly the offered note. The mint engines are rebuilt.
+- Names are cleaned wherever they are shown: sealed names and free-text
+  descriptions now lose control and bidirectional characters as foreign
+  names did, and every name loses the zero-width ones (U+200B-U+200D,
+  U+2060, U+FEFF), in the API and the console alike. An envelope counts
+  as sealed only when its hash is 64 lowercase hex characters, as Cachet
+  writes it.
 
 - SECURITY.md records the halo2_gadgets soundness advisory as resolved:
   the stack moved to the fixed circuit in 0.6.0, and no advisory is
@@ -107,65 +284,6 @@ All notable changes to Cachet are documented here. The format follows
   intermediates still accepted), tokio 1.53.3 (RUSTSEC-2026-0386,
   `AsyncFd` constructors that break I/O safety). `server/Cargo.lock`
   moves these four crates and nothing else.
-
-### Fixed
-
-- The server waits for the database it was given, and no longer runs
-  without it. With `CACHET_DATABASE_URL` set, it retries the connection
-  for a minute, then exits so its supervisor restarts it. It used to start
-  in scan-only mode and stay there: after a host reboot the public
-  registry came up three seconds before Postgres, and its listings hung
-  for two and a half days while `/healthz` stayed green. With the variable
-  unset (a developer without Postgres) the scan-only fallback is
-  unchanged. The uptime probe now asks the registry for a listing, and the
-  smoke check gives each request twenty seconds instead of waiting forever.
-- The README's honest-scope note says where ZSA stands: not on mainnet
-  and not part of NU7. Mainnet has had a v6 transaction format since
-  NU6.3 (ZIP 229, Ironwood), but it carries no ZSA bundles; the v6 Cachet
-  builds is the one the withdrawn ZIP 230 specified. SECURITY.md adds
-  that with Orchard sealed since NU6.3, ZSA has to be carried over to the
-  Ironwood pool before a mainnet Cachet exists to retarget.
-- The README's testnet link points to QEDIT's own announcement of the
-  network Cachet runs on (`rpc.test-zsa.org`). It used to point to the
-  forum thread of the community ZSA testnet at `zsa.methyl.cc`, a
-  separate network not run by QEDIT.
-- The landing's registry, steps and notice show without JavaScript. Their
-  scroll entrance hid them from the server-rendered HTML on, so a page
-  whose scripts failed stayed blank below the hero; they now hide only
-  once an inline script has marked the page as scripted.
-- Fields and ghost buttons have an edge you can see: a new
-  `--color-field-edge` holds 3:1 against the ground, the surface and a
-  field's own fill, where the old hairline measured 1.4:1.
-- The "Seal at mint" switch slides its knob with `translate` instead of
-  animating `left` through `transition-all`, and stands still under
-  reduced motion.
-- `deploy.sh` no longer ends with warnings that `POSTGRES_PASSWORD`,
-  `CACHET_SEED_PHRASE` and `CACHET_SNAPSHOT_KEY` are unset: its closing
-  `docker compose ps` now reads `.env.prod` like the `up` before it. The
-  stack always had its secrets; only the check parsed the file without
-  them. DEPLOY.md's operations commands pass `--env-file` the same way.
-
-### Changed
-
-- Labels read in the body face, in sentence case, without letter-spacing:
-  the testnet tag, the footer's headings, the node readout, the swap
-  board's columns, the reference's section names and the transaction
-  page's captions. The swap page's heading is "Swap board" without the
-  small capitals above it.
-- Meta lines are sentences instead of strings joined by middle dots (the
-  footer's promise, the swap board's testnet notice, the 404, the asset
-  page's hash hints), and links and pagers say their verb without an
-  arrow glued to it.
-- The rest of the console follows: step titles are numbered "1. Issuer
-  identity" rather than "1 · Issuer identity" (mint, swaps, terms), and the
-  engine readout, an asset's history, the swap slots and the operator's
-  lists read as comma-separated lines.
-- Every colour the console draws comes from the theme. White and black
-  overlays are the ink and a new green-leaning `shade`; the card, field,
-  button, popover and lightbox shadows, the card sheen and the landing's
-  glow are named tokens. Nothing changes on screen. The social cards and
-  the app icon keep literal colours, since the image renderer cannot read
-  CSS variables, and the QR code keeps pure black on white for scanners.
 
 ## [0.6.0] - 2026-10-07
 
