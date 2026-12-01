@@ -2,9 +2,12 @@
 
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
+import { useMemo } from "react";
 
 import { AssetThumb, AssetTitle, type ListedAsset, shortId } from "@/components/asset-chip";
+import { IssuerMark } from "@/components/issuer-mark";
 import { api, problemMessage } from "@/lib/api";
+import { homonymWarning, nameCounts, sameNameCount } from "@/lib/homonyms";
 import { ghostButton, primaryButton } from "@/lib/ui";
 
 /** Time left before an offer comes down, in plain words. */
@@ -33,18 +36,21 @@ export function useListedAssets() {
   });
 }
 
-/** One side of an offer: how much of which asset. */
+/** One side of an offer: how much of which asset, and whose. */
 export function OfferSide({
   amount,
   id,
   asset,
   compact = false,
+  sameName = 0,
 }: {
   amount: number;
   id: string;
   asset?: ListedAsset;
   /** Leave the supply state out, where the room is short. */
   compact?: boolean;
+  /** How many listed assets carry this asset's name, itself included. */
+  sameName?: number;
 }) {
   return (
     <Link href={`/assets/${id}`} className="group flex min-w-0 items-center gap-3" title={id}>
@@ -58,10 +64,19 @@ export function OfferSide({
             <AssetTitle asset={asset} />
           </span>
         </span>
-        <span className="font-data truncate text-[12px] text-neutral-500">
-          {shortId(id)}
-          {asset && !compact ? (asset.finalized ? ", sealed supply" : ", open supply") : ""}
+        {/* The issuer under the name: another key can seal the same one. */}
+        <span className="font-data flex min-w-0 items-center gap-2.5 text-[12px] text-neutral-500">
+          <IssuerMark issuer={asset?.issuer} className="shrink-0" />
+          <span className="truncate">
+            {shortId(id)}
+            {asset && !compact ? (asset.finalized ? ", sealed supply" : ", open supply") : ""}
+          </span>
         </span>
+        {sameName > 1 && (
+          <span data-testid="swap-homonym" className="mt-1 text-[13px] text-accent">
+            {homonymWarning(sameName)}
+          </span>
+        )}
       </span>
     </Link>
   );
@@ -93,6 +108,12 @@ export function SwapBoard({
   });
   const listed = useListedAssets();
   const open = offers.data?.length ?? 0;
+  // Names several listed assets carry: the offer says so on that side.
+  const counts = useMemo(() => nameCounts(listed.data?.values() ?? []), [listed.data]);
+  const side = (id: string) => {
+    const asset = listed.data?.get(id);
+    return { asset, sameName: sameNameCount(asset, counts) };
+  };
 
   return (
     <div className="flex flex-col gap-7">
@@ -155,7 +176,7 @@ export function SwapBoard({
                   <OfferSide
                     amount={offer.give_amount}
                     id={offer.give_asset}
-                    asset={listed.data?.get(offer.give_asset)}
+                    {...side(offer.give_asset)}
                   />
                   <span
                     className="flex items-center gap-2 text-accent sm:flex-col sm:gap-0.5"
@@ -171,7 +192,7 @@ export function SwapBoard({
                   <OfferSide
                     amount={offer.want_amount}
                     id={offer.want_asset}
-                    asset={listed.data?.get(offer.want_asset)}
+                    {...side(offer.want_asset)}
                   />
                   {/* One row on a phone; two cells beside the offer on a wider screen. */}
                   <div className="flex items-center justify-between gap-4 sm:contents">

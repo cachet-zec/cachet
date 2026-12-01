@@ -1,8 +1,10 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 
 import { AssetThumb, AssetTitle, type ListedAsset, shortId } from "@/components/asset-chip";
+import { IssuerMark } from "@/components/issuer-mark";
+import { nameCounts, sameNameCount } from "@/lib/homonyms";
 import { input } from "@/lib/ui";
 
 /** What the picker knows of an asset, from the registry's listing. */
@@ -18,6 +20,11 @@ export const FIELD_HEIGHT = "h-12";
  * Choose an asset by name from a list, or paste its id. The registry's
  * listing is the one the page already holds (the same request for every
  * visitor), so searching tells the registry nothing.
+ *
+ * `assets` comes in chain order, oldest first: among names of the same
+ * standing, the first minted is offered first, so a newer asset taking an
+ * older one's name never pushes it down. Every option shows its issuer, and
+ * a name more than one asset carries says so.
  */
 export function AssetPicker({
   id,
@@ -55,8 +62,32 @@ export function AssetPicker({
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listId = useId();
+  const counts = useMemo(() => nameCounts(assets), [assets]);
   const second = (asset: PickableAsset) =>
     detail ? detail(asset) : `${shortId(asset.asset_id)}${asset.finalized ? ", sealed" : ""}`;
+  // The name, and how many assets carry it when it is not the only one.
+  const firstLine = (asset: PickableAsset | undefined) => {
+    const shared = sameNameCount(asset, counts);
+    return (
+      <span className="flex min-w-0 items-baseline gap-2">
+        <span className="truncate text-sm">
+          <AssetTitle asset={asset} />
+        </span>
+        {shared > 1 && (
+          <span className="font-data shrink-0 text-[12px] text-accent">
+            {shared} with this name
+          </span>
+        )}
+      </span>
+    );
+  };
+  // The issuer, then the detail.
+  const secondLine = (asset: PickableAsset) => (
+    <span className="font-data flex min-w-0 items-center gap-2.5 text-[12px] text-neutral-500">
+      <IssuerMark issuer={asset.issuer} className="shrink-0" />
+      <span className="truncate">{second(asset)}</span>
+    </span>
+  );
 
   const chosen = value.trim().toLowerCase();
   if (isAssetId(chosen)) {
@@ -65,15 +96,18 @@ export function AssetPicker({
       <div
         data-testid={`${testId}-chosen`}
         className={`${FIELD_HEIGHT} flex items-center gap-3 rounded-md border border-ink/10 bg-shade/30 px-2.5 shadow-field`}
+        title={chosen}
       >
         <AssetThumb asset={asset} id={chosen} />
         <span className="flex min-w-0 flex-1 flex-col leading-tight">
-          <span className="truncate text-sm">
-            <AssetTitle asset={asset} />
-          </span>
-          <span className="font-data truncate text-[12px] text-neutral-500" title={chosen}>
-            {asset ? second(asset) : shortId(chosen)}
-          </span>
+          {firstLine(asset)}
+          {asset ? (
+            secondLine(asset)
+          ) : (
+            <span className="font-data truncate text-[12px] text-neutral-500">
+              {shortId(chosen)}
+            </span>
+          )}
         </span>
         <button
           type="button"
@@ -99,7 +133,8 @@ export function AssetPicker({
         ? showAll || asset.name_source === "envelope"
         : asset.display_name?.toLowerCase().includes(needle) || asset.asset_id.startsWith(needle),
     )
-    // Sealed names first, then labels, then the rest; listing order inside.
+    // Sealed names first, then labels, then the rest; chain order inside,
+    // oldest first (the order `assets` comes in), never newest first.
     .map((asset, order) => ({ asset, order }))
     .sort((a, b) => rank(a.asset.name_source) - rank(b.asset.name_source) || a.order - b.order)
     .slice(0, MAX_SHOWN)
@@ -183,12 +218,8 @@ export function AssetPicker({
             >
               <AssetThumb asset={asset} id={asset.asset_id} />
               <span className="flex min-w-0 flex-1 flex-col leading-tight">
-                <span className="truncate text-sm">
-                  <AssetTitle asset={asset} />
-                </span>
-                <span className="font-data truncate text-[12px] text-neutral-500">
-                  {second(asset)}
-                </span>
+                {firstLine(asset)}
+                {secondLine(asset)}
               </span>
             </li>
           ))}

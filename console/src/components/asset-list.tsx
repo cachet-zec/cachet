@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { AssetName } from "@/components/asset-name";
+import { IssuerMark } from "@/components/issuer-mark";
 import { AssetRowsSkeleton, Bone } from "@/components/skeleton";
 import { apiBaseUrl } from "@/lib/api";
 import { type AssetSummary, fetchAssetPage } from "@/lib/asset-pages";
@@ -305,6 +306,10 @@ export function AssetList() {
                     assetId={asset.asset_id}
                   />
                 </span>
+                {/* Under the name: another key can seal the same one. */}
+                <span className="mt-0.5 flex min-w-0 px-0.5 text-[13px]">
+                  <IssuerMark issuer={asset.issuer} className="min-w-0 truncate" />
+                </span>
                 <span className="mt-1 flex items-center justify-between gap-2 px-0.5 pb-0.5">
                   <span className="font-data text-[13px] text-accent">
                     {asset.total_supply.toLocaleString("en-US")}
@@ -370,7 +375,10 @@ export function AssetList() {
                     </span>
                   </span>
                 </div>
+                {/* The issuer first, right under the name: two keys can
+                    seal the same name, and only the key tells them apart. */}
                 <p className="mt-0.5 flex gap-3 font-data text-[13px] text-neutral-600">
+                  <IssuerMark issuer={asset.issuer} className="shrink-0" />
                   <span className="min-w-0 truncate">{asset.asset_id}</span>
                   {order === "active" && asset.last_height != null && (
                     <span className="shrink-0" title="Height of the latest issuance, burn or seal">

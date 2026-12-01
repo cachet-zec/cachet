@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 
 import { AssetName } from "@/components/asset-name";
+import { IssuerMark } from "@/components/issuer-mark";
 import { api, apiBaseUrl } from "@/lib/api";
 import { AssetRowsSkeleton } from "@/components/skeleton";
 import { FEATURED_ASSET_IDS } from "@/lib/site";
@@ -116,25 +117,30 @@ export function FeaturedAssets() {
               {asset.asset_id.slice(0, 2)}
             </span>
           )}
-          <span className="flex min-w-0 flex-1 items-baseline gap-2">
-            <AssetName
-              name={asset.display_name}
-              source={asset.name_source}
-              assetId={asset.asset_id}
-            />
-            {/* Provenance carried visibly, not just by typeface: on a
-                landing a reader has no way to tell a name sealed into an
-                asset id from an issuer's free-text label, and the registry
-                indexes both because it indexes everyone. Only unsealed
-                names need the caveat, as on the asset page. */}
-            {asset.name_source === "free_text" && (
-              <span
-                className={`${stamp} shrink-0`}
-                title="Issuer-chosen free text; not a verified name"
-              >
-                unverified
-              </span>
-            )}
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="flex min-w-0 items-baseline gap-2">
+              <AssetName
+                name={asset.display_name}
+                source={asset.name_source}
+                assetId={asset.asset_id}
+              />
+              {/* Provenance carried visibly, not just by typeface: on a
+                  landing a reader has no way to tell a name sealed into an
+                  asset id from an issuer's free-text label, and the registry
+                  indexes both because it indexes everyone. Only unsealed
+                  names need the caveat, as on the asset page. */}
+              {asset.name_source === "free_text" && (
+                <span
+                  className={`${stamp} shrink-0`}
+                  title="Issuer-chosen free text; not a verified name"
+                >
+                  unverified
+                </span>
+              )}
+            </span>
+            {/* Sealed is bound to the asset id, not to an issuer: another
+                key can seal the same name, and this is how to tell. */}
+            <IssuerMark issuer={asset.issuer} className="text-[13px]" />
           </span>
           {asset.finalized && <span className={stamp}>sealed</span>}
           <span className="font-data shrink-0 text-base text-accent tabular-nums">

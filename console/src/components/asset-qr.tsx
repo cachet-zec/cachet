@@ -72,16 +72,16 @@ export function AssetShare({ assetId, digest }: { assetId: string; digest?: stri
     <div className="mt-4 flex flex-col gap-5 sm:flex-row sm:items-start">
       <QrCode
         value={value}
-        label={current === "digest" ? "QR code of the asset digest" : "QR code of this page"}
+        label={current === "digest" ? "QR code of the Asset UUID" : "QR code of this page"}
       />
       <div className="flex min-w-0 flex-col gap-3">
         <div className="flex flex-wrap gap-2" role="group" aria-label="What the QR code holds">
           {tab("link", "Page link")}
-          {digest && tab("digest", "Asset digest")}
+          {digest && tab("digest", "Asset UUID")}
         </div>
         <p className="max-w-prose text-[15px] leading-relaxed text-neutral-400">
           {current === "digest"
-            ? "The 64-byte Asset Digest (ZIP 227), the compact form wallets can load an asset from. Derived in your browser."
+            ? "The 64-byte Asset UUID (ZIP 227), the compact form wallets can load an asset from. Derived in your browser."
             : "Opens this page. Whoever scans it runs the same checks in their own browser, so they trust the chain, not you."}
         </p>
         <div className="flex items-start justify-between gap-3">

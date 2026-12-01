@@ -9,8 +9,10 @@ import { CopyButton } from "@/components/copy-button";
 import { OfferSide } from "@/components/swap-board";
 import { api, problemMessage } from "@/lib/api";
 import { type Call, useBrowserWallet } from "@/lib/browser-wallet";
-import { askToNotify, useSwapMaker } from "@/lib/swap-maker";
+import { homonymWarning, nameCounts, sameNameCount } from "@/lib/homonyms";
+import { askToNotify, blockHeightOf, useSwapMaker } from "@/lib/swap-maker";
 import { card, cardTitle, ghostButton, input, label, primaryButton } from "@/lib/ui";
+import { parseUnits, unitsProblem } from "@/lib/units";
 import { scanToTip, type WalletState } from "@/lib/wallet-scan";
 
 /** The parts of an offer a person decides on (the rest is for the engine). */
@@ -43,6 +45,28 @@ async function relayAndConfirm(
   }
   throw new Error("Relayed, but not seen in a block after three minutes. Rescan later.");
 }
+
+/**
+ * Wait until the chain shows `txid` in a block, and say which. A block
+ * going by proves nothing about this transaction: only the transaction's
+ * own height does.
+ */
+async function waitForBlock(txid: string): Promise<number> {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const height = await blockHeightOf(txid);
+    if (height !== null) return height;
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+  }
+  throw new Error(
+    `Relayed, but transaction ${txid.slice(0, 16)}… is not in a block after three minutes. It can still land until it expires: look it up later before counting on it.`,
+  );
+}
+
+/** One side of an offer that shares its name with other assets. */
+type Homonym = { role: string; assetId: string; count: number };
+
+/** What a confirmation is about to do, once its homonyms were looked at. */
+type Confirming = { action: "post" } | { action: "relist"; slot: number } | { action: "take" };
 
 /**
  * Atomic swaps between two browsers, one OrchardZSA transaction for both
@@ -90,6 +114,7 @@ export function SwapPanel({
     status: boardStatus,
     setStatus: setBoardStatus,
     done: makerDone,
+    stalled: makerStalled,
     txid: makerTxid,
     height: makerHeight,
     clear: clearOffer,
@@ -109,7 +134,15 @@ export function SwapPanel({
   const [offerText, setOfferText] = useState("");
   const [takeJson, setTakeJson] = useState<string | null>(null);
   const [signatureText, setSignatureText] = useState("");
-  const [swapped, setSwapped] = useState<string | null>(null);
+  // The swap, once the chain shows it in a block.
+  const [swapped, setSwapped] = useState<{ txid: string; height: number } | null>(null);
+
+  // A step that names an asset carrying the same name as others, held
+  // until the person has seen the full asset id and issuer key.
+  const [confirming, setConfirming] = useState<Confirming | null>(null);
+  useEffect(() => {
+    setConfirming(null);
+  }, [role, giveAsset, giveAmount, wantAsset, wantAmount, relistWant, relistAmount, offerText]);
 
   useEffect(() => {
     setWallet(null);
@@ -136,6 +169,15 @@ export function SwapPanel({
   useEffect(() => {
     if (unseen > 0) markSeen();
   }, [unseen, markSeen]);
+
+  // An offer that can no longer fill is cancelled from the swap slots
+  // list, which needs the wallet read: read it, so the Cancel is there.
+  useEffect(() => {
+    if (!enabled || !makerStalled || wallet || stage !== null) return;
+    void refresh();
+    // refresh is a plain function of this render; only the stall matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, makerStalled, wallet]);
 
   // An offer taken from the board: load it on the taker's side.
   useEffect(() => {
@@ -180,7 +222,9 @@ export function SwapPanel({
     let cancelled = false;
     api.GET("/api/v1/assets").then(({ data }) => {
       if (cancelled || !data) return;
-      setAssets(data);
+      // The listing comes newest first; the pickers want chain order, so a
+      // newer asset taking an older one's name is never offered first.
+      setAssets([...data].reverse());
     });
     return () => {
       cancelled = true;
@@ -229,14 +273,21 @@ export function SwapPanel({
   const prepareOffer = () => {
     if (listOnBoard) askToNotify();
     return step("Parking the units in a swap slot…", async () => {
+      // Everything the offer will say is checked before a unit moves: a
+      // bad amount found after the move would leave them parked for nothing.
+      const give = parseUnits(giveAmount);
+      if (give === null) throw new Error(`Units you give: ${unitsProblem(giveAmount)}`);
+      const want = parseUnits(wantAmount);
+      if (want === null) throw new Error(`Units you want: ${unitsProblem(wantAmount)}`);
+      const wanted = wantAsset.trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(wanted)) {
+        throw new Error("The asset you want must be an asset id (64 hex characters).");
+      }
       const trimmed = seed.trim();
       let state = await scan(trimmed);
       const used = new Set(state.swap_slots.map((s) => s.slot));
       const slot = [0, 1, 2, 3].find((candidate) => !used.has(candidate));
       if (slot === undefined) throw new Error("All four swap slots are in use: withdraw one.");
-      if (!/^[0-9a-f]{64}$/.test(wantAsset.trim().toLowerCase())) {
-        throw new Error("The asset you want must be an asset id (64 hex characters).");
-      }
       const slotAddress = await call<string>("swap_slot_address", { seed: trimmed, slot });
       const chain = await api.GET("/api/v1/chain");
       if (chain.error) throw new Error(problemMessage(chain.error));
@@ -244,7 +295,7 @@ export function SwapPanel({
       const moved = await call<{ tx_hex: string }>("build_spend", {
         seed: trimmed,
         asset_id: giveAsset,
-        amount: Number(giveAmount),
+        amount: give,
         recipient: slotAddress,
         target_height: chain.data.tip_height + 1,
       });
@@ -258,8 +309,8 @@ export function SwapPanel({
       const json = await call<string>("swap_make_offer", {
         seed: trimmed,
         slot,
-        want_asset: wantAsset.trim().toLowerCase(),
-        want_amount: Number(wantAmount),
+        want_asset: wanted,
+        want_amount: want,
       });
       setMadeOffer({ slot, json });
       if (listOnBoard) {
@@ -281,12 +332,14 @@ export function SwapPanel({
       if (!/^[0-9a-f]{64}$/.test(relistWant.trim().toLowerCase())) {
         throw new Error("Choose the asset you want in exchange.");
       }
+      const want = parseUnits(relistAmount);
+      if (want === null) throw new Error(`Units you want: ${unitsProblem(relistAmount)}`);
       setWallet(await scan(trimmed));
       const json = await call<string>("swap_make_offer", {
         seed: trimmed,
         slot,
         want_asset: relistWant.trim().toLowerCase(),
-        want_amount: Number(relistAmount),
+        want_amount: want,
       });
       setStage("Listing it on the board…");
       const posted = await api.POST("/api/v1/swaps", { body: { offer: json } });
@@ -391,25 +444,34 @@ export function SwapPanel({
     });
 
   // The taker's page waits for the maker's answer, then completes the swap.
+  // One request at a time: the next is scheduled once this one answered.
   useEffect(() => {
     if (!takeFrom || !takerToken || swapped) return;
     let done = false;
-    const timer = setInterval(() => {
-      if (done) return;
-      void api
-        .GET("/api/v1/swaps/{id}/countersignature", {
-          params: { path: { id: takeFrom } },
-          headers: { "x-swap-token": takerToken },
-        })
-        .then(({ data }) => {
-          if (done || !data?.countersignature) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const next = () => {
+      timer = setTimeout(async () => {
+        const { data } = await api
+          .GET("/api/v1/swaps/{id}/countersignature", {
+            params: { path: { id: takeFrom } },
+            headers: { "x-swap-token": takerToken },
+          })
+          .catch(() => ({ data: undefined }));
+        if (done) return;
+        if (data?.countersignature) {
           done = true;
           setSignatureText(data.countersignature);
           void finishSwap(data.countersignature);
-        })
-        .catch(() => undefined);
-    }, 4_000);
-    return () => clearInterval(timer);
+          return;
+        }
+        next();
+      }, 4_000);
+    };
+    next();
+    return () => {
+      done = true;
+      clearTimeout(timer);
+    };
     // finishSwap is a plain function of this render; the effect only needs
     // to restart when the take or its token change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -422,18 +484,23 @@ export function SwapPanel({
         countersignature: (signature ?? signatureText).trim(),
       });
       setStage("Relaying, then waiting for the block…");
-      const before = wallet?.scanned_height ?? 0;
-      setWallet(
-        await relayAndConfirm(call, trimmed, finished.tx_hex, (s) => s.scanned_height > before),
-      );
-      setSwapped(finished.txid);
+      const relayed = await api.POST("/api/v1/relay", { body: { tx_hex: finished.tx_hex } });
+      if (relayed.error) throw new Error(problemMessage(relayed.error));
+      // The swap's own transaction in a block, by the id computed here:
+      // nothing is announced, and the offer is not closed, before that.
+      const height = await waitForBlock(finished.txid);
+      setSwapped({ txid: finished.txid, height });
       if (takeFrom && takerToken) {
-        // Tell the board, and through it the maker's page, that it landed.
-        await api.DELETE("/api/v1/swaps/{id}", {
-          params: { path: { id: takeFrom } },
-          headers: { "x-swap-token": takerToken },
-        });
+        // Tell the board that it landed; the maker's page checks the chain.
+        await api
+          .DELETE("/api/v1/swaps/{id}", {
+            params: { path: { id: takeFrom } },
+            headers: { "x-swap-token": takerToken },
+          })
+          .catch(() => undefined);
       }
+      setStage("Updating your holdings…");
+      setWallet(await scanToTip(call, trimmed));
       onChange();
     });
 
@@ -443,20 +510,108 @@ export function SwapPanel({
   const heldRow = wallet?.holdings.find((holding) => holding.asset_id === giveAsset);
   const held = heldRow ? Number(heldRow.amount) : null;
   const byId = new Map((assets ?? []).map((asset) => [asset.asset_id, asset]));
-  const holdings: PickableAsset[] = (wallet?.holdings ?? []).map((holding) => ({
-    ...(byId.get(holding.asset_id) ?? {}),
-    asset_id: holding.asset_id,
-  }));
+  // Chain order too (oldest first), as the listing: unlisted ones last.
+  const order = new Map((assets ?? []).map((asset, index) => [asset.asset_id, index]));
+  const position = (assetId: string) => order.get(assetId) ?? Number.MAX_SAFE_INTEGER;
+  const holdings: PickableAsset[] = (wallet?.holdings ?? [])
+    .map((holding) => ({
+      ...(byId.get(holding.asset_id) ?? {}),
+      asset_id: holding.asset_id,
+    }))
+    .sort((a, b) => position(a.asset_id) - position(b.asset_id));
   const heldOf = (assetId: string) =>
     Number(wallet?.holdings.find((holding) => holding.asset_id === assetId)?.amount ?? "0");
   const wantChosen = wantAsset.trim().toLowerCase();
+  const giveUnits = parseUnits(giveAmount);
+  const wantUnits = parseUnits(wantAmount);
   const offerReady =
     giveAsset !== "" &&
     /^[0-9a-f]{64}$/.test(wantChosen) &&
-    Number(giveAmount) > 0 &&
-    Number(wantAmount) > 0 &&
-    (held === null || Number(giveAmount) <= held);
+    giveUnits !== null &&
+    wantUnits !== null &&
+    (held === null || giveUnits <= held);
+  // An amount typed wrong is said under the fields, not only by a grey button.
+  const amountProblem =
+    giveAmount.trim() !== "" && giveUnits === null
+      ? `Units you give: ${unitsProblem(giveAmount)}`
+      : wantAmount.trim() !== "" && wantUnits === null
+        ? `Units you want: ${unitsProblem(wantAmount)}`
+        : null;
+  const relistUnits = parseUnits(relistAmount);
   const inFlight = madeOffer !== null || listing !== null;
+
+  // Names that more than one listed asset carries: said beside the asset,
+  // and confirmed with the full asset id and issuer key before a step that
+  // commits to it.
+  const counts = nameCounts(assets ?? []);
+  const sharedName = (assetId: string) => sameNameCount(byId.get(assetId), counts);
+  const homonyms = (sides: [string, string][]): Homonym[] =>
+    sides
+      .map(([side, assetId]) => ({ role: side, assetId, count: sharedName(assetId) }))
+      .filter((side) => side.count > 1);
+  const takeHomonyms = (summary: OfferSummary) =>
+    homonyms([
+      ["You get", summary.give_asset],
+      ["You pay", summary.want_asset],
+    ]);
+  // Run `action` now, or hold it for a confirmation when a side is a homonym.
+  const confirmFirst = (what: Confirming, sides: Homonym[], action: () => void) => {
+    if (sides.length > 0) setConfirming(what);
+    else action();
+  };
+  const confirmPanel = (sides: Homonym[], go: string, action: () => void) => (
+    <div
+      role="alertdialog"
+      aria-label="Check the issuer"
+      data-testid="swap-homonym-confirm"
+      className="rounded-md border border-accent/50 bg-accent/[0.04] px-4 py-3.5"
+    >
+      <p className="text-base font-medium text-accent">Several assets carry this name</p>
+      <p className="mt-1 text-sm leading-relaxed text-neutral-300">
+        A name is bound to an asset id, not to an issuer: anyone can seal the same one. Only the
+        asset id and the issuer key below say which asset this is. Check them before going on.
+      </p>
+      <dl className="mt-3 flex flex-col gap-3.5">
+        {sides.map((side) => (
+          <div key={side.role}>
+            <dt className="text-sm text-neutral-300">
+              {side.role}: <AssetTitle asset={byId.get(side.assetId)} />{" "}
+              <span className="text-accent">({homonymWarning(side.count)})</span>
+            </dt>
+            <dd className="font-data mt-1.5 grid grid-cols-[5.5rem_minmax(0,1fr)] gap-x-2 gap-y-1 text-[13px] leading-relaxed">
+              <span className="text-neutral-500">asset id</span>
+              <span className="break-all text-neutral-200">{side.assetId}</span>
+              <span className="text-neutral-500">issuer key</span>
+              <span className="break-all text-neutral-200">
+                {byId.get(side.assetId)?.issuer ?? "not known to this registry"}
+              </span>
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <div className="mt-4 flex flex-wrap gap-3">
+        <button
+          type="button"
+          data-testid="swap-homonym-go"
+          className={`${primaryButton} !px-5 !py-2.5 !text-sm`}
+          disabled={busy}
+          onClick={() => {
+            setConfirming(null);
+            action();
+          }}
+        >
+          {go}
+        </button>
+        <button
+          type="button"
+          className={`${ghostButton} !px-5 !py-2.5 !text-sm`}
+          onClick={() => setConfirming(null)}
+        >
+          Back
+        </button>
+      </div>
+    </div>
+  );
   let made: OfferSummary | null = null;
   try {
     made = madeOffer ? (JSON.parse(madeOffer.json) as OfferSummary) : null;
@@ -484,6 +639,7 @@ export function SwapPanel({
           amount={give.give_amount}
           id={give.give_asset}
           asset={byId.get(give.give_asset)}
+          sameName={sharedName(give.give_asset)}
         />
         <span aria-hidden className="text-lg text-accent">
           →
@@ -493,6 +649,7 @@ export function SwapPanel({
           amount={give.want_amount}
           id={give.want_asset}
           asset={byId.get(give.want_asset)}
+          sameName={sharedName(give.want_asset)}
         />
       </div>
     </div>
@@ -585,7 +742,9 @@ export function SwapPanel({
                   type="number"
                   inputMode="numeric"
                   min={1}
+                  step={1}
                   max={held ?? undefined}
+                  aria-invalid={giveAmount.trim() !== "" && giveUnits === null}
                   value={giveAmount}
                   onChange={(event) => setGiveAmount(event.target.value)}
                 />
@@ -626,26 +785,59 @@ export function SwapPanel({
                   type="number"
                   inputMode="numeric"
                   min={1}
+                  step={1}
+                  aria-invalid={wantAmount.trim() !== "" && wantUnits === null}
                   value={wantAmount}
                   onChange={(event) => setWantAmount(event.target.value)}
                 />
               </div>
+              {/^[0-9a-f]{64}$/.test(wantChosen) && sharedName(wantChosen) > 1 && (
+                <p data-testid="swap-want-homonym" className="-mt-2 text-[13px] text-accent">
+                  {homonymWarning(sharedName(wantChosen))}.
+                </p>
+              )}
+              {amountProblem && (
+                <p data-testid="swap-amount-problem" className="-mt-2 text-[13px] text-red-400">
+                  {amountProblem}
+                </p>
+              )}
 
               {offerReady &&
+                giveUnits !== null &&
+                wantUnits !== null &&
                 offerCard("Your offer", {
                   give_asset: giveAsset,
-                  give_amount: Number(giveAmount),
+                  give_amount: giveUnits,
                   want_asset: wantChosen,
-                  want_amount: Number(wantAmount),
+                  want_amount: wantUnits,
                 })}
+
+              {confirming?.action === "post" &&
+                confirmPanel(
+                  homonyms([
+                    ["You give", giveAsset],
+                    ["You want", wantChosen],
+                  ]),
+                  listOnBoard ? "Post the offer" : "Prepare the offer",
+                  () => void prepareOffer(),
+                )}
 
               <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
                 <button
                   type="button"
                   data-testid="swap-prepare"
                   className={primaryButton}
-                  disabled={busy || !offerReady}
-                  onClick={prepareOffer}
+                  disabled={busy || !offerReady || confirming !== null}
+                  onClick={() =>
+                    confirmFirst(
+                      { action: "post" },
+                      homonyms([
+                        ["You give", giveAsset],
+                        ["You want", wantChosen],
+                      ]),
+                      () => void prepareOffer(),
+                    )
+                  }
                 >
                   {listOnBoard ? "Post the offer" : "Prepare the offer"}
                 </button>
@@ -676,7 +868,15 @@ export function SwapPanel({
               data-testid="swap-board-status"
               className={makerDone ? doneStrip : statusStrip}
             >
-              {makerDone ? <span aria-hidden>✓</span> : pulse}
+              {makerDone ? (
+                <span aria-hidden>✓</span>
+              ) : makerStalled ? (
+                <span aria-hidden className="font-data text-accent">
+                  !
+                </span>
+              ) : (
+                pulse
+              )}
               <span>
                 {boardStatus}
                 {makerTxid && (
@@ -829,19 +1029,51 @@ export function SwapPanel({
                                 type="number"
                                 inputMode="numeric"
                                 min={1}
+                                step={1}
+                                aria-invalid={relistAmount.trim() !== "" && relistUnits === null}
                                 value={relistAmount}
                                 onChange={(event) => setRelistAmount(event.target.value)}
                               />
                             </div>
+                            {sharedName(relistWant.trim().toLowerCase()) > 1 && (
+                              <p className="text-[13px] text-accent">
+                                {homonymWarning(sharedName(relistWant.trim().toLowerCase()))}.
+                              </p>
+                            )}
+                            {relistAmount.trim() !== "" && relistUnits === null && (
+                              <p className="text-[13px] text-red-400">
+                                Units you want: {unitsProblem(relistAmount)}
+                              </p>
+                            )}
+                            {confirming?.action === "relist" &&
+                              confirming.slot === parked.slot &&
+                              confirmPanel(
+                                homonyms([
+                                  ["You give", holding.asset_id],
+                                  ["You want", relistWant.trim().toLowerCase()],
+                                ]),
+                                "Post the offer",
+                                () => void relist(parked.slot),
+                              )}
                             <button
                               type="button"
                               className={`${primaryButton} self-start !px-5 !py-2.5 !text-sm`}
                               disabled={
                                 busy ||
+                                confirming !== null ||
                                 !/^[0-9a-f]{64}$/.test(relistWant.trim().toLowerCase()) ||
-                                Number(relistAmount) <= 0
+                                relistUnits === null
                               }
-                              onClick={() => relist(parked.slot)}
+                              onClick={() =>
+                                confirmFirst(
+                                  { action: "relist", slot: parked.slot },
+                                  homonyms([
+                                    ["You give", holding.asset_id],
+                                    ["You want", relistWant.trim().toLowerCase()],
+                                  ]),
+                                  () => void relist(parked.slot),
+                                )
+                              }
                             >
                               Post these {Number(holding.amount).toLocaleString("en-US")} units
                             </button>
@@ -892,6 +1124,7 @@ export function SwapPanel({
                     amount={offer.give_amount}
                     id={offer.give_asset}
                     asset={byId.get(offer.give_asset)}
+                    sameName={sharedName(offer.give_asset)}
                   />
                 </div>
               </div>
@@ -903,6 +1136,7 @@ export function SwapPanel({
                     amount={offer.want_amount}
                     id={offer.want_asset}
                     asset={byId.get(offer.want_asset)}
+                    sameName={sharedName(offer.want_asset)}
                   />
                 </div>
                 {wallet && (
@@ -919,13 +1153,20 @@ export function SwapPanel({
               </div>
             </div>
           )}
+          {offer &&
+            !swapped &&
+            confirming?.action === "take" &&
+            confirmPanel(takeHomonyms(offer), "Take it: build and sign", () => void takeOffer())}
           {!swapped && (
             <button
               type="button"
               data-testid="swap-take"
               className={`${primaryButton} self-start`}
-              disabled={busy || offer === null || canPay === false}
-              onClick={takeOffer}
+              disabled={busy || offer === null || canPay === false || confirming !== null}
+              onClick={() =>
+                offer &&
+                confirmFirst({ action: "take" }, takeHomonyms(offer), () => void takeOffer())
+              }
             >
               Take it: build and sign
             </button>
@@ -979,11 +1220,12 @@ export function SwapPanel({
               <span>
                 Swapped in one transaction:{" "}
                 <Link
-                  href={`/tx/${swapped}`}
+                  href={`/tx/${swapped.txid}`}
                   className="font-data underline decoration-emerald-300/40 underline-offset-2"
                 >
-                  {swapped.slice(0, 16)}…
+                  {swapped.txid.slice(0, 16)}…
                 </Link>
+                <span className="font-data">{`, block ${swapped.height.toLocaleString("en-US")}`}</span>
               </span>
             </div>
           )}

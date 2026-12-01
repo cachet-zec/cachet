@@ -4,8 +4,10 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { CopyButton } from "@/components/copy-button";
+import { IssuerMark } from "@/components/issuer-mark";
 import { api, problemMessage } from "@/lib/api";
 import { card, cardTitle, ghostButton, input, label, primaryButton, stamp } from "@/lib/ui";
+import { parseUnits, unitsProblem } from "@/lib/units";
 import { scanToTip, type WalletState } from "@/lib/wallet-scan";
 
 type SpendForm = {
@@ -14,6 +16,9 @@ type SpendForm = {
   recipient: string;
   amount: string;
 };
+
+/** A held asset as the registry lists it. */
+type Listed = { name: string | null; source: string | null; issuer: string | null };
 
 /**
  * The browser wallet: scan the public chain locally (raw blocks are the
@@ -45,7 +50,9 @@ export function HoldingsPanel({
   const [stage, setStage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<{ txid: string; kind: string } | null>(null);
-  const [names, setNames] = useState<Record<string, string>>({});
+  // What the registry's listing says of each held asset: its name, where
+  // the name comes from, and the key that issued it.
+  const [names, setNames] = useState<Record<string, Listed | null>>({});
   // Synchronous re-entrancy guard: the button, the post-mint refresh and
   // the post-spend refresh can all ask for a scan; the wallet feed is
   // order-sensitive, so exactly one runs at a time.
@@ -71,11 +78,16 @@ export function HoldingsPanel({
     let cancelled = false;
     api.GET("/api/v1/assets").then(({ data }) => {
       if (cancelled || !data) return;
-      const byId = new Map(data.map((a) => [a.asset_id, a.display_name ?? ""]));
+      const byId = new Map(
+        data.map((a) => [
+          a.asset_id,
+          { name: a.display_name ?? null, source: a.name_source ?? null, issuer: a.issuer ?? null },
+        ]),
+      );
       setNames((known) => {
         const next = { ...known };
         for (const h of held)
-          if (!(h.asset_id in next)) next[h.asset_id] = byId.get(h.asset_id) ?? "";
+          if (!(h.asset_id in next)) next[h.asset_id] = byId.get(h.asset_id) ?? null;
         return next;
       });
     });
@@ -118,6 +130,8 @@ export function HoldingsPanel({
     setError(null);
     setReceipt(null);
     try {
+      const amount = parseUnits(form.amount);
+      if (amount === null) throw new Error(unitsProblem(form.amount) ?? "Invalid amount.");
       const trimmedSeed = seed.trim();
       setStage("Reading the chain…");
       const fetchChain = () => api.GET("/api/v1/chain");
@@ -139,7 +153,7 @@ export function HoldingsPanel({
       const built = await call<{ tx_hex: string; txid: string }>("build_spend", {
         seed: trimmedSeed,
         asset_id: form.asset_id,
-        amount: Number(form.amount),
+        amount,
         recipient: form.mode === "transfer" ? form.recipient.trim() : null,
         target_height: chain.data.tip_height + 1,
       });
@@ -170,9 +184,11 @@ export function HoldingsPanel({
 
   if (!enabled) return null;
 
+  // Whole units, within what the engine can build change for.
+  const amountProblem = form && form.amount.trim() !== "" ? unitsProblem(form.amount) : null;
   const canSpend =
     form !== null &&
-    Number(form.amount) > 0 &&
+    parseUnits(form.amount) !== null &&
     (form.mode === "burn" || form.recipient.trim() !== "") &&
     !stage &&
     !scanning;
@@ -234,16 +250,32 @@ export function HoldingsPanel({
               data-testid={`holding-${holding.asset_id.slice(0, 8)}`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <Link
-                  className="min-w-0 text-[13px] text-accent underline decoration-accent/30"
-                  href={`/assets/${holding.asset_id}`}
-                >
-                  {names[holding.asset_id] ? (
-                    <span className="break-words">{names[holding.asset_id]}</span>
-                  ) : (
-                    <span className="font-data break-all">{holding.asset_id.slice(0, 16)}…</span>
+                {/* The name with its provenance, and beside it the issuer:
+                    another key can seal the same name. */}
+                <span className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5 text-[13px]">
+                  <Link
+                    className="min-w-0 text-accent underline decoration-accent/30"
+                    href={`/assets/${holding.asset_id}`}
+                  >
+                    {names[holding.asset_id]?.name ? (
+                      <span
+                        className={`break-words ${names[holding.asset_id]?.source === "envelope" ? "" : "italic"}`}
+                        title={
+                          names[holding.asset_id]?.source === "envelope"
+                            ? undefined
+                            : "Free-text label, not a sealed name"
+                        }
+                      >
+                        {names[holding.asset_id]?.name}
+                      </span>
+                    ) : (
+                      <span className="font-data break-all">{holding.asset_id.slice(0, 16)}…</span>
+                    )}
+                  </Link>
+                  {holding.asset_id in names && (
+                    <IssuerMark issuer={names[holding.asset_id]?.issuer} />
                   )}
-                </Link>
+                </span>
                 <span className="font-data text-[13px] text-neutral-300">× {holding.amount}</span>
                 <span className="flex gap-2">
                   <button
@@ -311,7 +343,10 @@ export function HoldingsPanel({
                         value={form.amount}
                         onChange={(event) => setForm({ ...form, amount: event.target.value })}
                         type="number"
+                        inputMode="numeric"
                         min={1}
+                        step={1}
+                        aria-invalid={amountProblem !== null}
                       />
                     </div>
                     <button
@@ -332,6 +367,11 @@ export function HoldingsPanel({
                       Cancel
                     </button>
                   </div>
+                  {amountProblem && (
+                    <p data-testid="spend-amount-problem" className="text-[13px] text-red-400">
+                      {amountProblem}
+                    </p>
+                  )}
                   {form.mode === "burn" && (
                     <p className="text-[13px] leading-snug text-neutral-500">
                       Burning destroys the units permanently: the public supply decreases, on chain,

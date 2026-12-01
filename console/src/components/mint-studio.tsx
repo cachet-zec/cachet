@@ -16,6 +16,7 @@ import { useBrowserWallet } from "@/lib/browser-wallet";
 import { assertSealsWhatWasTyped } from "@/lib/sealed-check";
 import { safeImageDataUri } from "@/lib/sealed-name";
 import { card, cardTitle, input, label, primaryButton, stamp } from "@/lib/ui";
+import { MAX_UNITS, parseUnits, unitsProblem } from "@/lib/units";
 
 /**
  * The browser mint studio: keys are generated and held in this page's
@@ -188,7 +189,10 @@ export function MintStudio() {
     setSigned(null);
     // Kept from proof to relay: a failure in between must not lose the transaction.
     let unrelayed: SignedTx | null = null;
+    // Whole units within MAX_MONEY, checked before anything is sealed or proved.
+    const units = sealing ? 0 : parseUnits(amount);
     try {
+      if (units === null) throw new Error(unitsProblem(amount) ?? "Invalid amount.");
       const trimmedSeed = seed.trim();
 
       // 1. Seal the full bundle — name, optional description and image —
@@ -281,7 +285,7 @@ export function MintStudio() {
       const built = await call<{ tx_hex: string; txid: string; asset_id: string }>("build", {
         seed: trimmedSeed,
         description: chainDescription,
-        amount: sealing ? 0 : Number(amount),
+        amount: units,
         finalize: sealing ? true : finalize,
         first_issuance: firstIssuance,
         target_height: chain.data.tip_height + 1,
@@ -390,11 +394,13 @@ export function MintStudio() {
     }
   };
 
+  // Said under the field as soon as something is typed there.
+  const amountProblem = sealing || amount.trim() === "" ? null : unitsProblem(amount);
   const canMint =
     issuer !== null &&
     seedSaved &&
     name.trim() !== "" &&
-    (sealing !== null || Number(amount) > 0) &&
+    (sealing !== null || parseUnits(amount) !== null) &&
     !stage &&
     !paused &&
     (!locked || remintId === locked.assetId);
@@ -594,8 +600,21 @@ export function MintStudio() {
                     value={amount}
                     onChange={(event) => setAmount(event.target.value)}
                     type="number"
+                    inputMode="numeric"
                     min={1}
+                    max={MAX_UNITS}
+                    step={1}
+                    aria-invalid={amountProblem !== null}
+                    aria-describedby="mint-amount-hint"
                   />
+                  <p
+                    id="mint-amount-hint"
+                    data-testid="mint-amount-hint"
+                    className={`text-[13px] leading-snug ${amountProblem ? "text-red-400" : "text-neutral-500"}`}
+                  >
+                    {amountProblem ??
+                      `Whole units, up to ${MAX_UNITS.toLocaleString("en-US")}: past that, a later transfer or burn could not be built.`}
+                  </p>
                 </div>
               )}
               <button
