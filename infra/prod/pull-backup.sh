@@ -8,8 +8,9 @@
 #   bash infra/prod/pull-backup.sh root@your-host            # -> ~/cachet-backups
 #   bash infra/prod/pull-backup.sh root@your-host /some/dir
 #
-# Fetches only the newest dump, checks the gzip is whole, and skips the
-# copy when that file is already here. Nothing on the host is touched.
+# Fetches only the newest dump, checks the gzip is whole and holds the
+# bundle table, and skips the copy when that file is already here.
+# Nothing on the host is touched.
 set -euo pipefail
 
 HOST="${1:?usage: pull-backup.sh user@host [local-dir]}"
@@ -30,6 +31,13 @@ if [ -s "$DEST/$name" ]; then
 else
     scp -q -o StrictHostKeyChecking=accept-new "$HOST:$latest" "$DEST/$name.part"
     gzip -t "$DEST/$name.part"
+    # A whole gzip can still be an empty dump: insist on the bundle table.
+    # (grep -c reads the whole stream, so pipefail sees no SIGPIPE.)
+    if ! zcat "$DEST/$name.part" | grep -c '^COPY public\.metadata_bundles ' > /dev/null; then
+        rm -f "$DEST/$name.part"
+        echo "the newest dump on $HOST holds no bundle table: check the backup timer" >&2
+        exit 1
+    fi
     mv "$DEST/$name.part" "$DEST/$name"
     echo "pulled: $DEST/$name"
 fi
