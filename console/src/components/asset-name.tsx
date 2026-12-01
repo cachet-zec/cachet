@@ -2,7 +2,9 @@
  * Anti-phishing display rule (shared with ZIP 227 guidance): a name is
  * never rendered without its provenance.
  *
- * - `envelope`  — sealed into the asset id via the metadata hash: a real name.
+ * - `envelope`  — sealed: bound to this asset id, not to an issuer (the
+ *                 metadata hash is part of the id; another key can seal
+ *                 the same name).
  * - `free_text` — issuer-chosen, unverified label: dimmed italic.
  * - none        — unresolved: only the asset id identifies it.
  */

@@ -1,9 +1,10 @@
 # Vendored librustzcash (QED-it fork) + proving-key cache patch
 
 This directory is a snapshot of the crates Cachet consumes from
-`QED-it/librustzcash` at rev `0ea737548f7aea6124056df54d55f6c5a35ef914`
-(the exact rev previously pinned by git in `server/Cargo.toml`), with ONE
-functional patch applied.
+`QED-it/librustzcash` at rev `c5c232db` (`zcash_primitives` 0.28, the
+line with the fixed Orchard circuit, since Cachet 0.6.0), with ONE
+functional patch applied. Until 0.6.0 the snapshot was rev `0ea73754`,
+the rev previously pinned by git in `server/Cargo.toml`.
 
 ## The patch
 

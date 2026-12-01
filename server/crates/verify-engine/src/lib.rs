@@ -22,7 +22,7 @@
 //! in whoever served it.
 //!
 //! The same inputs also give the asset's other ZIP 227 names: the
-//! description hash and the Asset Digest, the 64-byte form the ZIP suggests
+//! description hash and the Asset UUID, the 64-byte form the ZIP suggests
 //! wallets exchange (a QR code, for one). They are returned alongside
 //! the id so a page never shows one it did not derive itself.
 //!
@@ -38,7 +38,8 @@ use wasm_bindgen::prelude::*;
 /// byte followed by the 32-byte key.
 const ISSUANCE_KEY_BYTES: usize = 33;
 
-/// BLAKE2b personalization of the Asset Digest (ZIP 227, "Asset Digests").
+/// BLAKE2b personalization of the Asset UUID (ZIP 227; earlier drafts called
+/// it the Asset Digest, hence the string).
 const ASSET_DIGEST_PERSONALIZATION: &[u8; 16] = b"ZSA-Asset-Digest";
 
 /// Version byte of a ZIP 227 Asset Identifier encoding.
@@ -105,7 +106,7 @@ pub fn identity(issuance_key_hex: &str, description: &str) -> Result<Identity, S
     })
 }
 
-/// Derive the asset id, description hash and Asset Digest for the browser,
+/// Derive the asset id, description hash and Asset UUID for the browser,
 /// as lowercase hex.
 ///
 /// `issuance_key_hex` is the 66-character ZIP 227 encoding served as an

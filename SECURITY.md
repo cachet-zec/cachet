@@ -26,8 +26,10 @@ we state it rather than hide it.
 
 Mitigations in place: the console is open source (MIT), the wasm engine
 is built by the same single script CI runs (a served asset can be diffed
-against a rebuild), a strict Content-Security-Policy limits what a page
-can do, and the public instance holds nothing that helps an attacker
+against a rebuild), a Content-Security-Policy limits which origins a
+page can load from and connect to (it still allows inline scripts, which
+the Next.js build needs; a nonce-based policy is planned), and the
+public instance holds nothing that helps an attacker
 mint as anyone else (asset ids derive from user keys it never sees).
 The engine a mint executes (the worker and the three wasm builds) is
 committed to the repository, listed with its hashes in

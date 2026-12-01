@@ -1,6 +1,18 @@
 # ADR-000 — zcash_tx_tool observations (spec for `cachet-chain`)
 
 - **Status:** accepted (milestone C shipped; kept as the `cachet-chain` reference)
+
+> **Partly superseded since 0.6.0.** The pin table below is the stack as
+> of `zcash_tx_tool` `655298f`. Cachet now runs QEDIT's `zsa1` line:
+> orchard `cf801a5` and librustzcash `c5c232db`, both vendored with a
+> patch (`server/vendor/*/README*`), halo2 `ef3d0ba2`, sapling-crypto
+> `e785faaa`, and Zebra `f0635ce9` in CI (`server/Cargo.toml`,
+> `.github/workflows/ci.yml`). The `core2` lockfile gotcha is gone, the
+> Zebra protocol-version patch below was fixed upstream (QED-it/zebra#183),
+> and asset state now comes from the Postgres index, not a full scan.
+> "NU7" throughout means QEDIT's name for the ZSA activation on their
+> chain, not mainnet NU7 (ZIP 259), which shipped without ZSA.
+
 - **Date:** 2026-08-29
 - **Source studied:** `QED-it/zcash_tx_tool` @ `655298f` (v0.5.0, June 2026)
 

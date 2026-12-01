@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useId, useState } from "react";
 
 import { AssetName } from "@/components/asset-name";
+import { IssuerMark } from "@/components/issuer-mark";
 import { api, apiBaseUrl, problemMessage } from "@/lib/api";
 import { fetchKept } from "@/lib/kept";
 import { card, cardTitle, ghostButton, input, stamp } from "@/lib/ui";
@@ -188,8 +189,12 @@ export function AssetLookup() {
                       source={asset.name_source}
                       assetId={asset.asset_id}
                     />
-                    <span className="font-data truncate text-[13px] text-neutral-500">
-                      {asset.asset_id.slice(0, 12)}…
+                    {/* Two keys can seal the same name: the issuer says which. */}
+                    <span className="flex min-w-0 items-center gap-2.5 text-[13px]">
+                      <IssuerMark issuer={asset.issuer} className="shrink-0" />
+                      <span className="font-data truncate text-neutral-500">
+                        {asset.asset_id.slice(0, 12)}…
+                      </span>
                     </span>
                   </span>
                   <span className="font-data shrink-0 text-[13px] text-accent">
@@ -240,8 +245,9 @@ export function AssetLookup() {
                 </span>
               )}
             </div>
-            <p className="mt-0.5 truncate font-data text-[13px] text-neutral-600">
-              {found.assetId}
+            <p className="mt-0.5 flex gap-3 font-data text-[13px] text-neutral-600">
+              {found.onChain && <IssuerMark issuer={found.onChain.issuer} className="shrink-0" />}
+              <span className="min-w-0 truncate">{found.assetId}</span>
             </p>
           </div>
           <span

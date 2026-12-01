@@ -5,7 +5,7 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Json, Router};
 use cachet_domain::AssetId;
 
@@ -60,8 +60,14 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/wallet", get(wallet_balances))
         .route("/api/v1/assets/{asset_id}/transfers", post(transfer_asset))
         .route("/api/v1/assets/{asset_id}/burns", post(burn_asset))
-        .route("/api/v1/relay", post(relay_transaction))
-        .route("/api/v1/metadata", post(upload_metadata))
+        .route(
+            "/api/v1/relay",
+            body_limited(post(relay_transaction), RELAY_BODY_LIMIT_BYTES),
+        )
+        .route(
+            "/api/v1/metadata",
+            body_limited(post(upload_metadata), METADATA_BODY_LIMIT_BYTES),
+        )
         .route("/api/v1/metadata/{sha256}", get(get_metadata))
         .route("/api/v1/metadata/{sha256}/image", get(get_metadata_image))
         // Token-gated operator surface; 404 unless CACHET_ADMIN_TOKEN is set.
@@ -81,6 +87,35 @@ pub(crate) fn router() -> Router<AppState> {
 /// references yet may hold at most this many bytes before uploads pause
 /// until the garbage collector drains them.
 pub const ORPHAN_POOL_CAP_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Largest relay body. The largest transaction the console builds is a
+/// swap, whose take is capped at 192 KiB of JSON (`MAX_TAKE_BYTES` in
+/// swaps.rs) with the transaction in it as hex: relayed, the same hex
+/// in a few bytes of JSON. 256 KiB holds it with room, some forty
+/// OrchardZSA actions, and nothing much larger reaches the parser.
+pub const RELAY_BODY_LIMIT_BYTES: usize = 256 * 1024;
+
+/// Largest metadata upload body: an image data URI (256,000 bytes), a
+/// description, a name and a link at their caps even with every character
+/// of them JSON-escaped (six bytes each, under 38 KB), and the field names.
+pub const METADATA_BODY_LIMIT_BYTES: usize = 320 * 1024;
+
+/// `route` with a request-body cap of its own, tighter than the router's.
+/// Past it, the refusal is a problem document like every other one: axum's
+/// own answer is a plain-text 413 a client cannot tell from a proxy's.
+fn body_limited(route: MethodRouter<AppState>, limit_bytes: usize) -> MethodRouter<AppState> {
+    route
+        .layer(axum::extract::DefaultBodyLimit::max(limit_bytes))
+        .layer(axum::middleware::map_response(
+            move |response: Response| async move {
+                if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    ApiError::PayloadTooLarge { limit_bytes }.into_response()
+                } else {
+                    response
+                }
+            },
+        ))
+}
 
 /// Issuer-level moderation, applied wherever an asset's content can be
 /// obtained: a hidden issuance key's assets answer 410 from every route,
@@ -169,7 +204,9 @@ pub(crate) async fn chain_info(
 pub(crate) struct RawTransactionsParams {
     /// First block height of the page (min 1).
     pub start_height: u64,
-    /// Blocks per page (1-100, default 25).
+    /// Blocks per page (1-100, default 25). A page also ends once it holds
+    /// about 4 MiB of transactions, never before its first block: read the
+    /// last height returned, not this number, to know where to go on.
     pub limit: Option<u64>,
 }
 
@@ -799,6 +836,7 @@ pub(crate) async fn get_kept(
     responses(
         (status = 202, body = TxResponse, description = "Accepted by the chain"),
         (status = 400, body = crate::error::ProblemDetails, content_type = "application/problem+json"),
+        (status = 413, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "The body is larger than any transaction this relay carries (256 KiB)"),
         (status = 422, body = crate::error::ProblemDetails, content_type = "application/problem+json"),
         (status = 429, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "This client already has the maximum number of relays in flight (retry shortly), has spent its relay budget for the minute (wait a minute), or has landed as many relays as one address may in five minutes (wait a few minutes)"),
         (status = 503, body = crate::error::ProblemDetails, content_type = "application/problem+json"),
@@ -814,7 +852,7 @@ pub(crate) async fn relay_transaction(
     // client: a budget per minute (rate: a script relaying one proof at a
     // time was never refused by the slot cap), what it can have in flight,
     // and its share of the breaker's window (below); the slot and an
-    // unused place in the share free themselves when this handler returns,
+    // unused place in the share free themselves when the relay is over,
     // whatever happened.
     if state.write_paths_paused() {
         return Err(ApiError::MintsPaused);
@@ -822,7 +860,7 @@ pub(crate) async fn relay_transaction(
     if !state.client_limits.take_relay(client) {
         return Err(ApiError::RelayBudgetSpent);
     }
-    let _slot = state
+    let slot = state
         .client_limits
         .begin_relay(client)
         .ok_or(ApiError::RelayBusy)?;
@@ -845,60 +883,92 @@ pub(crate) async fn relay_transaction(
     })?;
     // One relay at a time from here, and the pause read again once the
     // turn comes: relays that queued before the breaker tripped are
-    // refused rather than mined one after the other.
-    let turn = state.relay_turn.lock().await;
+    // refused rather than mined one after the other. A client that hangs
+    // up while it waits for its turn simply leaves the queue.
+    let turn = state.relay_turn.clone().lock_owned().await;
     if state.write_paths_paused() {
         return Err(ApiError::MintsPaused);
     }
-    let receipt = state.chain.relay(tx_bytes).await?;
-    // Only a relay the node accepted counts toward the instance's own
-    // breaker, whoever sent it: per-client budgets stop one address, this
-    // stops a crowd of them. A transaction the node refuses mined nothing
-    // and counts for nothing; counted, junk sent at one client's allowed
-    // rate paused everyone. The relay that trips it has landed: it is
-    // answered like any other, and the next one finds the instance paused.
-    let trip = state.breaker.record();
-    // After the breaker's own count, so a client's window never forgets a
-    // relay the breaker still holds.
-    if let Some(share) = share {
-        share.landed();
-    }
-    drop(turn);
-    if let Some(trip) = trip {
-        tracing::warn!(
-            relays = trip.relays,
-            pause_secs = trip.until_unix - trip.since_unix,
-            "circuit breaker: relay flood, write paths paused automatically"
-        );
-        if let Some(webhook) = &state.mint_webhook {
-            let webhook = webhook.clone();
-            let content = format!(
-                "⛔ **Minting paused automatically**: the node accepted {} relays in five \
-                 minutes (threshold {}). Reopens by itself in {} minutes; resume earlier from \
-                 /admin.",
-                trip.relays,
-                state.breaker.threshold(),
-                (trip.until_unix - trip.since_unix) / 60
-            );
-            tokio::spawn(async move {
-                let sent = reqwest::Client::new()
-                    .post(webhook.as_ref())
-                    .json(&serde_json::json!({ "content": content }))
-                    .timeout(std::time::Duration::from_secs(5))
-                    .send()
-                    .await;
-                if let Err(error) = sent {
-                    // The URL is the webhook's secret: never in the log.
-                    let error = error.without_url();
-                    tracing::warn!(%error, "breaker webhook delivery failed");
-                }
-            });
+    // From its turn on, the relay belongs to the instance, not to the
+    // connection: it runs on a task of its own, which this handler only
+    // waits for. Run in the handler, a client hanging up while its block
+    // was being mined dropped the relay half-way, after the node had the
+    // block and before the breaker counted it or the client's share kept
+    // it: a mined relay the instance never heard of, as often as a client
+    // cared to hang up. Now it is mined or refused, counted, and its turn,
+    // slot and share released, whatever the client does meanwhile.
+    let task_state = state.clone();
+    let relayed = tokio::spawn(async move {
+        let receipt = task_state.chain.relay(tx_bytes).await?;
+        // Only a relay the node accepted counts toward the instance's own
+        // breaker, whoever sent it: per-client budgets stop one address,
+        // this stops a crowd of them. A transaction the node refuses mined
+        // nothing and counts for nothing; counted, junk sent at one
+        // client's allowed rate paused everyone. The relay that trips it
+        // has landed: it is answered like any other, and the next one
+        // finds the instance paused.
+        let trip = task_state.breaker.record();
+        // After the breaker's own count, so a client's window never
+        // forgets a relay the breaker still holds.
+        if let Some(share) = share {
+            share.landed();
         }
+        drop(turn);
+        drop(slot);
+        if let Some(trip) = trip {
+            notify_breaker_trip(&task_state, &trip);
+        }
+        notify_mint(&task_state, &receipt);
+        Ok::<_, cachet_chain::ChainError>(receipt)
+    });
+    let receipt = relayed.await.map_err(|error| {
+        ApiError::Chain(cachet_chain::ChainError::Unavailable {
+            reason: format!("relay task failed: {error}"),
+        })
+    })??;
+    let txid = receipt.txid;
+    Ok((StatusCode::ACCEPTED, Json(txid.into())))
+}
+
+/// Tell the operator the breaker paused the write paths (log, and the
+/// webhook when one is configured).
+fn notify_breaker_trip(state: &AppState, trip: &crate::breaker::Trip) {
+    tracing::warn!(
+        relays = trip.relays,
+        pause_secs = trip.until_unix - trip.since_unix,
+        "circuit breaker: relay flood, write paths paused automatically"
+    );
+    if let Some(webhook) = &state.mint_webhook {
+        let webhook = webhook.clone();
+        let content = format!(
+            "⛔ **Minting paused automatically**: the node accepted {} relays in five \
+             minutes (threshold {}). Reopens by itself in {} minutes; resume earlier from \
+             /admin.",
+            trip.relays,
+            state.breaker.threshold(),
+            (trip.until_unix - trip.since_unix) / 60
+        );
+        tokio::spawn(async move {
+            let sent = reqwest::Client::new()
+                .post(webhook.as_ref())
+                .json(&serde_json::json!({ "content": content }))
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await;
+            if let Err(error) = sent {
+                // The URL is the webhook's secret: never in the log.
+                let error = error.without_url();
+                tracing::warn!(%error, "breaker webhook delivery failed");
+            }
+        });
     }
-    // Operator notification for MINTS relayed through this instance —
-    // fire-and-forget, public facts only (asset ids and txid are chain
-    // data; no client address is read, let alone sent). Opt-in via
-    // CACHET_DISCORD_WEBHOOK; documented in PRIVACY.md P8.
+}
+
+/// Operator notification for MINTS relayed through this instance —
+/// fire-and-forget, public facts only (asset ids and txid are chain
+/// data; no client address is read, let alone sent). Opt-in via
+/// CACHET_DISCORD_WEBHOOK; documented in PRIVACY.md P8.
+fn notify_mint(state: &AppState, receipt: &cachet_chain::RelayReceipt) {
     if let (Some(webhook), false) = (&state.mint_webhook, receipt.issued_assets.is_empty()) {
         let webhook = webhook.clone();
         let txid = receipt.txid.to_string();
@@ -940,8 +1010,6 @@ pub(crate) async fn relay_transaction(
             }
         });
     }
-    let txid = receipt.txid;
-    Ok((StatusCode::ACCEPTED, Json(txid.into())))
 }
 
 /// Register a metadata bundle and get back the asset description that
@@ -955,7 +1023,8 @@ pub(crate) async fn relay_transaction(
         (status = 201, body = MetadataUploadResponse),
         (status = 400, body = crate::error::ProblemDetails, content_type = "application/problem+json"),
         (status = 410, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "These exact bytes were withheld or purged by this registry's operator"),
-        (status = 429, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "This client's upload budget for the minute is spent, or the pending-upload pool is at capacity"),
+        (status = 413, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "The body is larger than any valid bundle (320 KiB)"),
+        (status = 429, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "This client's upload budget for the minute or its byte budget for the half hour is spent, or the pending-upload pool is at capacity"),
         (status = 503, body = crate::error::ProblemDetails, content_type = "application/problem+json"),
     )
 )]
@@ -968,14 +1037,15 @@ pub(crate) async fn upload_metadata(
     // carry full bundles (name, description, image). The abuse bound is
     // chain-anchored — a bundle that no RESOLVED asset description
     // references is swept after a grace window, so durable storage costs
-    // a real zk proof and leaves a public trace — plus two throttles that
+    // a real zk proof and leaves a public trace — plus throttles that
     // keep the transient window itself bounded:
-    //   1. a per-client upload budget (nobody legitimately uploads
-    //      faster than they can prove mints, and one client's excess must
-    //      not become everyone's 429 - a global counter did exactly that);
+    //   1. per-client upload budgets, in uploads per minute and in bytes
+    //      per grace window (nobody legitimately uploads faster than they
+    //      can prove mints, and one client's excess must not become
+    //      everyone's 429 - a global counter did exactly that);
     //   2. a hard cap on the orphan pool, so a botnet cannot outrun the
     //      sweeper and exhaust the disk.
-    // The budget is keyed by a salted hash of the address, memory only,
+    // The budgets are keyed by a salted hash of the address, memory only,
     // never logged (PRIVACY.md P2 holds).
     if state.write_paths_paused() {
         return Err(ApiError::MintsPaused);
@@ -1006,10 +1076,23 @@ pub(crate) async fn upload_metadata(
     if store.is_hidden(sha256).await.map_err(metadata_error)? {
         return Err(ApiError::HiddenByOperator);
     }
-    let sha256 = store.put(bytes).await.map_err(metadata_error)?;
+    // The description is composed before anything is stored: a name the
+    // 512-byte envelope cannot carry (JSON escapes count) is refused with
+    // nothing left behind, where it used to leave an orphan behind its 400.
     let sha256_hex = hex::encode(sha256);
     let chain_description = cachet_domain::ChainDescription::compose(&bundle.name, &sha256_hex)
         .map_err(ApiError::Validation)?;
+    let size = bytes.len() as u64;
+    if !state.client_limits.take_upload_bytes(client, size) {
+        return Err(ApiError::UploadBytesSpent);
+    }
+    let stored = store.put(bytes).await.map_err(metadata_error)?;
+    // Counted at once, so the pool cap holds between two collector passes
+    // (and before the first one): what this put added is an orphan until
+    // a pass finds it referenced. Bytes the store already held add nothing.
+    if stored.added {
+        crate::ORPHAN_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    }
 
     Ok((
         StatusCode::CREATED,

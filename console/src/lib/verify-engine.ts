@@ -12,7 +12,7 @@
  * the id the reader asked for closes the chain, with nothing trusted.
  *
  * The same derivation yields the asset's other ZIP 227 names (description
- * hash, Asset Digest), so a page can show them without taking them from
+ * hash, Asset UUID), so a page can show them without taking them from
  * the registry either.
  *
  * The engine is a separate, much smaller wasm module than the mint one:
@@ -20,7 +20,7 @@
  */
 
 /** Bump on every rebuild of the verification engine, as for the mint one. */
-const ENGINE_VERSION = "2b5727d09a0b";
+const ENGINE_VERSION = "95dc0bf7f6c0";
 const BASE = "/verify-engine";
 
 /** What ZIP 227 derives from an issuer key and a description, in hex. */
@@ -29,7 +29,9 @@ export type AssetIdentity = {
   assetId: string;
   /** BLAKE2b-256 of the description ("ZSA-AssetDescCRH"). */
   assetDescHash: string;
-  /** BLAKE2b-512 of the encoded Asset Identifier ("ZSA-Asset-Digest"). */
+  /** The Asset UUID: BLAKE2b-512 of the encoded Asset Identifier
+   * (personalization "ZSA-Asset-Digest"; earlier drafts called it the
+   * Asset Digest, hence the field name). */
   assetDigest: string;
 };
 
@@ -60,6 +62,13 @@ function load(): Promise<Derive> {
 }
 
 /**
+ * The engine ran and refused the inputs: an issuer key that is not a ZIP 227
+ * encoding, or an empty description. Unlike a failed load, this is an
+ * answer about what the registry served, not about this browser.
+ */
+export class DerivationRefused extends Error {}
+
+/**
  * Derive the identity `issuanceKeyHex` would mint `description` under.
  *
  * The module is fetched once and reused; a failed load is not cached, so a
@@ -75,7 +84,13 @@ export async function deriveIdentity(
       throw error;
     });
   }
-  const derived = (await engine)(issuanceKeyHex, description);
+  const derive = await engine;
+  let derived: WasmIdentity;
+  try {
+    derived = derive(issuanceKeyHex, description);
+  } catch (refusal) {
+    throw new DerivationRefused(refusal instanceof Error ? refusal.message : String(refusal));
+  }
   try {
     return {
       assetId: derived.asset_id,

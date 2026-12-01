@@ -5,6 +5,7 @@ import { ImageResponse } from "next/og";
 
 import { SEAL_C_PATH, SEAL_EDGE_PATH } from "@/components/seal-mark";
 import { apiBaseUrl } from "@/lib/api";
+import { ISSUER_KEY, issuerFingerprint } from "@/lib/issuer";
 import { createRenderCache } from "@/lib/render-cache";
 
 export const alt = "A Zcash Shielded Asset on Cachet";
@@ -43,6 +44,10 @@ const ASSET_ID = /^[0-9a-f]{64}$/;
 
 type AssetCard = {
   name: string | null;
+  /** `free_text`: an issuer-chosen label, which the card says. */
+  source: string | null;
+  /** The issuer key's fingerprint: another key can seal the same name. */
+  issuer: string | null;
   supply: string;
   finalized: boolean;
   image: string | null;
@@ -65,6 +70,8 @@ async function loadCard(id: string): Promise<{ card: AssetCard | null; settled: 
     if (!response.ok) return { card: null, settled: response.status < 500 };
     const asset = (await response.json()) as {
       display_name?: string | null;
+      name_source?: string | null;
+      issuer?: string | null;
       total_supply?: string | number;
       finalized?: boolean;
       image_path?: string | null;
@@ -88,6 +95,10 @@ async function loadCard(id: string): Promise<{ card: AssetCard | null; settled: 
     return {
       card: {
         name: asset.display_name ?? null,
+        source: asset.name_source ?? null,
+        // Only a well-formed key is drawn: the text comes from the registry.
+        issuer:
+          asset.issuer && ISSUER_KEY.test(asset.issuer) ? issuerFingerprint(asset.issuer) : null,
         supply: String(asset.total_supply ?? ""),
         finalized: Boolean(asset.finalized),
         image,
@@ -199,7 +210,6 @@ async function drawCard(assetId: string | null, card: AssetCard | null) {
           }}
         >
           {card?.image ? (
-            // eslint-disable-next-line @next/next/no-img-element
             <img
               src={card.image}
               alt=""
@@ -226,8 +236,10 @@ async function drawCard(assetId: string | null, card: AssetCard | null) {
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flexGrow: 1 }}>
+          {/* A free-text label is what its issuer typed: said as such, as
+              on the asset page. */}
           <div style={{ fontSize: 17, letterSpacing: 6, color: ACCENT }}>
-            {card ? "ASSET" : "REGISTRY ENTRY"}
+            {card ? (card.source === "free_text" ? "UNVERIFIED LABEL" : "ASSET") : "REGISTRY ENTRY"}
           </div>
           <div
             style={{
@@ -246,6 +258,14 @@ async function drawCard(assetId: string | null, card: AssetCard | null) {
             <div style={{ display: "flex", alignItems: "baseline", gap: 14, marginTop: 22 }}>
               <div style={{ fontSize: 22, color: MUTED }}>supply</div>
               <div style={{ fontSize: 34, fontWeight: 500, color: ACCENT }}>{card.supply}</div>
+            </div>
+          )}
+          {/* A name is bound to an asset id, not to an issuer: the key
+              that issued it travels with the name. */}
+          {card?.issuer && (
+            <div style={{ display: "flex", alignItems: "baseline", gap: 14, marginTop: 8 }}>
+              <div style={{ fontSize: 22, color: MUTED }}>issuer</div>
+              <div style={{ fontSize: 26, color: INK }}>{card.issuer}</div>
             </div>
           )}
           <div
@@ -281,8 +301,13 @@ async function drawCard(assetId: string | null, card: AssetCard | null) {
             marginTop: 18,
           }}
         >
-          <div style={{ fontWeight: 500, fontSize: 21, color: INK }}>
-            cachetzec.com · verified in your browser
+          {/* A card is drawn from the registry's word and checks nothing:
+              the asset page is where the asset id is derived. */}
+          <div style={{ display: "flex", alignItems: "baseline", gap: 16 }}>
+            <div style={{ fontWeight: 500, fontSize: 21, color: INK }}>cachetzec.com</div>
+            <div style={{ fontSize: 17, color: MUTED }}>
+              checked on the asset page, not on this card
+            </div>
           </div>
           <div style={{ fontSize: 17, color: MUTED }}>{shortId}</div>
         </div>

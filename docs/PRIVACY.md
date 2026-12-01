@@ -7,16 +7,22 @@ document in the same PR and say why — silence is a bug.
 ## P1 — No telemetry, no analytics
 
 Neither the server nor the console contacts any third-party service at
-runtime. No analytics SDK, no error-reporting SaaS, no usage pings.
+runtime, the node the server reads the chain from aside. No analytics
+SDK, no error-reporting SaaS, no usage pings. The one exception is
+opt-in and the operator's: a Discord webhook told of relayed mints and
+outages (P8).
 
 _Verify:_ `grep -ri "sentry\|posthog\|analytics\|telemetry" console/src server/crates`
 returns only statements of this rule, no SDK and no endpoint; `NEXT_TELEMETRY_DISABLED=1`
-is set in CI and documented in SETUP.
+and `TURBO_TELEMETRY_DISABLED=1` are set in CI and documented in SETUP.
 
 ## P2 — No client addresses in logs
 
 The server never logs client IPs or request bodies. Log lines carry route,
-status, latency, and error kinds only.
+status, latency, and error kinds only. Neither does the proxy in front of
+it: the shipped Caddyfile configures no access log, and deletes the
+client's address, port and headers from the error lines Caddy writes for
+a failed request.
 
 _Verify:_ peer addresses are used in exactly two places in
 `server/crates/api`, both in memory only, never logged, never persisted:
@@ -24,8 +30,8 @@ the rate limiter's key extractor (peer address by default; client-IP
 headers such as `X-Forwarded-For` / `X-Real-IP` only behind a declared
 proxy — `CACHET_TRUST_PROXY`), pruned every minute; and the write-path
 throttles in `client_key.rs` (upload budget, relays per minute, relays in
-flight, relays landed per five minutes), which do not even hold the
-address —
+flight, relays landed per five minutes, swap offers and takes), which
+do not even hold the address —
 their key is `BLAKE2b(salt ‖ address)` with a salt drawn at process start
 and never written down, so the maps cannot be inverted and the salt dies
 with the process. Tracing calls log typed fields, never raw requests.

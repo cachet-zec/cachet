@@ -10,6 +10,8 @@ export type ListedAsset = {
   image_path?: string | null;
   finalized?: boolean;
   total_supply?: number;
+  /** The issuance key: what tells two assets carrying the same name apart. */
+  issuer?: string | null;
 };
 
 export const shortId = (id: string) => `${id.slice(0, 8)}…${id.slice(-6)}`;

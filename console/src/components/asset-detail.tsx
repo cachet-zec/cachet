@@ -10,12 +10,14 @@ import { AssetOffers } from "@/components/asset-offers";
 import { AssetShare } from "@/components/asset-qr";
 import { CopyButton } from "@/components/copy-button";
 import { IdPlate } from "@/components/id-plate";
+import { IssuerMark } from "@/components/issuer-mark";
 import { KeptAsset } from "@/components/kept-asset";
 import { SealedText } from "@/components/sealed-text";
 import { api, apiBaseUrl, problemMessage } from "@/lib/api";
-import { safeImageDataUri, sealedName } from "@/lib/sealed-name";
-import { deriveIdentity } from "@/lib/verify-engine";
-import { card, fieldLabel, ghostButton, input, stamp } from "@/lib/ui";
+import { ISSUER_KEY } from "@/lib/issuer";
+import { SHA256_HEX, safeImageDataUri, sealedName } from "@/lib/sealed-name";
+import { type AssetIdentity, DerivationRefused, deriveIdentity } from "@/lib/verify-engine";
+import { card, fieldLabel, ghostButton, input, stamp, stampNotable } from "@/lib/ui";
 
 /** A page section's heading: the engraved face, under a hairline. */
 const sectionTitle = "font-display text-2xl font-medium text-neutral-100";
@@ -34,7 +36,7 @@ function parseEnvelope(description: string | null | undefined): Envelope | null 
   if (!description) return null;
   try {
     const parsed = JSON.parse(description) as Envelope;
-    return parsed.v === 1 && typeof parsed.sha256 === "string" && parsed.sha256.length === 64
+    return parsed.v === 1 && typeof parsed.sha256 === "string" && SHA256_HEX.test(parsed.sha256)
       ? parsed
       : null;
   } catch {
@@ -91,6 +93,19 @@ function useVerifiedBundle(envelope: Envelope | null) {
   });
 }
 
+/** Where the asset id check stands. */
+type IdentityCheck =
+  /** No description is known: there is nothing to derive. */
+  | { status: "none" }
+  /** A description, but no issuer key the engine can derive from. */
+  | { status: "no-issuer" }
+  | { status: "pending" }
+  /** The engine did not run in this browser: nothing is known either way. */
+  | { status: "unknown" }
+  /** The description served does not derive this asset id. */
+  | { status: "failed" }
+  | { status: "ok"; derived: AssetIdentity };
+
 /**
  * Recompute the asset id from the issuer key and description served for it.
  *
@@ -99,46 +114,100 @@ function useVerifiedBundle(envelope: Envelope | null) {
  * cannot serve one that derives the asset id the reader asked for unless it
  * is the real one. Applies to every asset with a description, whatever the
  * format - envelope or free text.
+ *
+ * A registry that serves a description without a usable issuer key does
+ * not get to skip the check: that is a failure, said as such, never a
+ * check left pending.
  */
-function useDerivedIdentity(assetId: string, issuer?: string | null, description?: string | null) {
-  return useQuery({
-    queryKey: ["identity", assetId, description],
-    enabled: Boolean(issuer && description),
+function useDerivedIdentity(
+  assetId: string,
+  issuer?: string | null,
+  description?: string | null,
+): { check: IdentityCheck; retry: () => void } {
+  const keyServed = typeof issuer === "string" && ISSUER_KEY.test(issuer);
+  const query = useQuery({
+    queryKey: ["identity", assetId, issuer, description],
+    enabled: Boolean(description) && keyServed,
     retry: false,
     queryFn: async () => {
-      const derived = await deriveIdentity(issuer!, description!);
-      return { derived, matches: derived.assetId === assetId.toLowerCase() };
+      try {
+        const derived = await deriveIdentity(issuer!, description!);
+        return {
+          refused: false as const,
+          derived,
+          matches: derived.assetId === assetId.toLowerCase(),
+        };
+      } catch (error) {
+        // The engine loaded and refused the key: that is about what the
+        // registry served, not about this browser.
+        if (error instanceof DerivationRefused) return { refused: true as const };
+        throw error;
+      }
     },
   });
+  const retry = () => void query.refetch();
+  if (!description) return { check: { status: "none" }, retry };
+  if (!keyServed) return { check: { status: "no-issuer" }, retry };
+  if (query.data) {
+    if (query.data.refused) return { check: { status: "no-issuer" }, retry };
+    return {
+      check: query.data.matches
+        ? { status: "ok", derived: query.data.derived }
+        : { status: "failed" },
+      retry,
+    };
+  }
+  return { check: { status: query.isError ? "unknown" : "pending" }, retry };
 }
 
 /** The strongest statement the completed checks actually support. */
 function verificationBadge(
-  identity: { matches: boolean } | undefined,
+  identity: IdentityCheck,
   bundle: { verified: boolean } | undefined,
   hasEnvelope: boolean,
-) {
+): { tone: "ok" | "failed" | "notable"; label: string; title: string } | null {
   // Failures first, and an identity failure outranks: a description that
   // does not derive the asset id makes everything under it moot.
-  if (identity && !identity.matches) {
+  if (identity.status === "failed") {
     return {
-      ok: false,
+      tone: "failed",
       label: "✗ asset id mismatch",
       title:
         "The description served for this asset does not derive its asset id. " +
-        "Do not trust the name shown.",
+        "Its name, image and text are not shown.",
+    };
+  }
+  if (identity.status === "no-issuer") {
+    return {
+      tone: "failed",
+      label: "✗ cannot be checked",
+      title:
+        "Cannot be checked: the registry served no valid issuer key, so the asset id cannot " +
+        "be derived. Its name, image and text are not shown.",
     };
   }
   if (bundle && !bundle.verified) {
     return {
-      ok: false,
+      tone: "failed",
       label: "✗ metadata hash mismatch",
       title: "The bundle served does not hash to the commitment in the asset description.",
     };
   }
-  if (identity?.matches && hasEnvelope && bundle?.verified) {
+  if (identity.status === "unknown") {
     return {
-      ok: true,
+      tone: "notable",
+      label: "? not checked",
+      title:
+        "The asset id could not be recomputed in this browser, so its name, image and text " +
+        "are not shown.",
+    };
+  }
+  // Nothing green before the asset id is derived: the bundle alone only
+  // proves it matches a description nobody has checked yet.
+  if (identity.status !== "ok") return null;
+  if (hasEnvelope && bundle?.verified) {
+    return {
+      tone: "ok",
       label: "✓ fully verified in your browser",
       title:
         "Checked on your machine: the description derives this asset id (ZIP 227), and the " +
@@ -146,26 +215,21 @@ function verificationBadge(
         "from the registry.",
     };
   }
-  if (identity?.matches) {
-    return {
-      ok: true,
-      label: "✓ description verified in your browser",
-      title:
-        "The description served derives this asset id (ZIP 227), so it is the one the " +
-        "chain committed to.",
-    };
-  }
-  if (hasEnvelope && bundle?.verified) {
-    return {
-      ok: true,
-      label: "✓ metadata verified in your browser",
-      title:
-        "The bundle hashes to the commitment in the description. The description itself " +
-        "could not be re-derived here.",
-    };
-  }
-  return null;
+  return {
+    tone: "ok",
+    label: "✓ description verified in your browser",
+    title:
+      "The description served derives this asset id (ZIP 227), so it is the one the " +
+      "chain committed to.",
+  };
 }
+
+const badgeTone = {
+  ok: "rounded-full border border-emerald-400/40 px-3 py-0.5 font-data text-[13px] tracking-[0.04em] text-emerald-300",
+  failed:
+    "rounded-full border border-red-400/50 px-3 py-0.5 font-data text-[13px] tracking-[0.04em] text-red-300",
+  notable: stampNotable,
+} as const;
 
 /** The sealed image as the page's plate; click for full size, Escape closes. */
 function SealedImage({ src }: { src: string }) {
@@ -257,21 +321,38 @@ export function AssetDetail({
 
   const envelope = parseEnvelope(state.data?.description);
   const verification = useVerifiedBundle(envelope);
-  const identity = useDerivedIdentity(assetId, state.data?.issuer, state.data?.description);
-  const badge = verificationBadge(identity.data, verification.data, envelope !== null);
+  const { check: identity, retry: retryIdentity } = useDerivedIdentity(
+    assetId,
+    state.data?.issuer,
+    state.data?.description,
+  );
+  const badge = verificationBadge(identity, verification.data, envelope !== null);
+  const verified = identity.status === "ok";
+  // A description is known, and the asset id did not come out of it: the
+  // header then shows the id and why, nothing the description carries.
+  const withheld =
+    identity.status === "failed" ||
+    identity.status === "no-issuer" ||
+    identity.status === "unknown";
 
   // The name comes out of the description this page checks against the
   // asset id, and the image out of the bundle it hashes: never from the
-  // registry's `display_name` or `image_path`, which nothing verifies. Long
-  // free text is cut short; the full description is in the register below.
-  const sealed = sealedName(state.data?.description);
+  // registry's `display_name` or `image_path`, which nothing verifies. And
+  // only once that description derived the asset id: before, a registry
+  // could serve any name it likes. Long free text is cut short; the full
+  // description is in the register below.
+  const sealed = verified ? sealedName(state.data?.description) : null;
   const displayName =
-    sealed.name && sealed.name.length > 60 ? `${sealed.name.slice(0, 57).trimEnd()}…` : sealed.name;
-  const nameSource = sealed.source;
-  const sealedImage = verification.data?.verified
-    ? safeImageDataUri(verification.data.bundle.image_data_uri)
-    : null;
-  const imagePending = envelope !== null && verification.isPending;
+    sealed?.name && sealed.name.length > 60
+      ? `${sealed.name.slice(0, 57).trimEnd()}…`
+      : (sealed?.name ?? null);
+  const nameSource = sealed?.source ?? null;
+  const sealedImage =
+    verified && verification.data?.verified
+      ? safeImageDataUri(verification.data.bundle.image_data_uri)
+      : null;
+  const imagePending =
+    envelope !== null && (identity.status === "pending" || (verified && verification.isPending));
 
   const finalizedMeaning =
     "Finalized: consensus refuses further units, from anyone including the issuer. " +
@@ -326,23 +407,87 @@ export function AssetDetail({
               )}
               {!sealedImage && !imagePending && (
                 <p className="font-data mt-2.5 text-[13px] text-neutral-500">
-                  {envelope && !verification.data?.verified
-                    ? "Image not shown: the metadata could not be verified."
-                    : "No image sealed. Pattern drawn from the asset id."}
+                  {envelope && withheld
+                    ? identity.status === "unknown"
+                      ? "Image not shown: the asset id could not be checked here."
+                      : "Image not shown: the asset id did not check out."
+                    : envelope && !verification.data?.verified
+                      ? "Image not shown: the metadata could not be verified."
+                      : "No image sealed. Pattern drawn from the asset id."}
                 </p>
               )}
             </div>
 
             <div className="min-w-0">
               <h1
+                data-testid="asset-title"
                 className={
                   nameSource === "free_text"
                     ? "font-display text-4xl font-medium italic leading-[1.08] text-neutral-200 [overflow-wrap:anywhere] sm:text-5xl"
                     : "font-display text-4xl font-medium leading-[1.08] text-neutral-50 [overflow-wrap:anywhere] sm:text-5xl"
                 }
               >
-                {displayName ?? <span className="italic text-neutral-500">Unresolved asset</span>}
+                {displayName ??
+                  (identity.status === "pending" ? (
+                    <>
+                      <span className="sr-only">Checking the asset id…</span>
+                      <span
+                        aria-hidden
+                        className="block h-[1.08em] w-2/3 bg-surface motion-safe:animate-pulse"
+                      />
+                    </>
+                  ) : (
+                    <span className="italic text-neutral-500">
+                      {identity.status === "none" ? "Unresolved asset" : "Name not shown"}
+                    </span>
+                  ))}
               </h1>
+
+              {/* The key the name was derived with: a name is bound to an
+                  asset id, not to an issuer, and another key can seal the
+                  same one. Shown once the derivation proved it. */}
+              {verified && state.data.issuer && (
+                <p className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-neutral-400">
+                  Issued under key
+                  <Link
+                    href={`/issuers/${state.data.issuer}`}
+                    data-testid="asset-issuer"
+                    className="group"
+                  >
+                    <IssuerMark
+                      issuer={state.data.issuer}
+                      label={false}
+                      tone="text-neutral-200 transition group-hover:text-accent"
+                    />
+                  </Link>
+                </p>
+              )}
+
+              {withheld && (
+                <div data-testid="identity-warning" className="mt-4 max-w-prose">
+                  <p className="font-data break-all text-sm leading-relaxed text-neutral-300">
+                    {assetId}
+                  </p>
+                  <p
+                    className={`mt-3 text-base leading-relaxed ${identity.status === "unknown" ? "text-neutral-300" : "text-red-300"}`}
+                  >
+                    {identity.status === "failed"
+                      ? "The registry served a description that does not derive this asset id. Whatever name, image or text it carries is not shown: do not trust a page or a list that shows them."
+                      : identity.status === "no-issuer"
+                        ? "This asset cannot be checked: the registry served no valid issuer key. Its name, image and text are not shown."
+                        : "The asset id could not be recomputed in this browser, so its name, image and text are not shown."}
+                  </p>
+                  {identity.status === "unknown" && (
+                    <button
+                      type="button"
+                      className="mt-2 text-sm text-accent underline decoration-accent/30 underline-offset-4 transition hover:text-accent-hover"
+                      onClick={retryIdentity}
+                    >
+                      Try again
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 {nameSource === "free_text" && (
@@ -354,11 +499,7 @@ export function AssetDetail({
                   <span
                     data-testid="verification-badge"
                     title={badge.title}
-                    className={
-                      badge.ok
-                        ? "rounded-full border border-emerald-400/40 px-3 py-0.5 font-data text-[13px] tracking-[0.04em] text-emerald-300"
-                        : "rounded-full border border-red-400/50 px-3 py-0.5 font-data text-[13px] tracking-[0.04em] text-red-300"
-                    }
+                    className={badgeTone[badge.tone]}
                   >
                     {badge.label}
                   </span>
@@ -409,12 +550,12 @@ export function AssetDetail({
                 )}
               </div>
 
-              {/* Bundle content renders ONLY once the hash check passed: a
-                  registry that fails its own commitment gets a red badge,
-                  not a voice. A bundle's `external_url` is never shown: anyone
+              {/* Bundle content renders ONLY once the asset id derived and
+                  the hash check passed: a registry that fails either gets
+                  a red badge, not a voice. A bundle's `external_url` is never shown: anyone
                   can mint, and this page should not carry an address it has
                   not checked. The mint page does not offer the field. */}
-              {verification.data?.verified && verification.data.bundle.description && (
+              {verified && verification.data?.verified && verification.data.bundle.description && (
                 <SealedText className="mt-6" text={verification.data.bundle.description} />
               )}
             </div>
@@ -426,20 +567,16 @@ export function AssetDetail({
               <CheckRow
                 title="Asset id"
                 state={
-                  !state.data.description
-                    ? "none"
-                    : identity.data
-                      ? identity.data.matches
-                        ? "ok"
-                        : "failed"
-                      : identity.isError
-                        ? "unknown"
-                        : "pending"
+                  identity.status === "failed" || identity.status === "no-issuer"
+                    ? "failed"
+                    : identity.status
                 }
                 text={{
                   ok: "Derived from the issuer key and the description (ZIP 227).",
                   failed:
-                    "The description served does not derive this asset id. Do not trust the name shown.",
+                    identity.status === "no-issuer"
+                      ? "Cannot be checked: the registry served no valid issuer key. The name, image and text are not shown."
+                      : "The description served does not derive this asset id. Its name, image and text are not shown.",
                   pending: "Recomputing the asset id from the issuer key and the description…",
                   unknown: "The asset id could not be recomputed in this browser.",
                   none: "No description is known for this asset yet, so there is nothing to derive.",
@@ -451,20 +588,26 @@ export function AssetDetail({
                 state={
                   !envelope
                     ? "none"
-                    : verification.data
-                      ? verification.data.verified
-                        ? "ok"
-                        : "failed"
-                      : verification.isError
-                        ? "unknown"
-                        : "pending"
+                    : withheld
+                      ? "unknown"
+                      : identity.status === "pending"
+                        ? "pending"
+                        : verification.data
+                          ? verification.data.verified
+                            ? "ok"
+                            : "failed"
+                          : verification.isError
+                            ? "unknown"
+                            : "pending"
                 }
                 text={{
                   ok: "Name, text and image match the hash sealed into the asset id.",
                   failed:
                     "The bundle served does not hash to the commitment in the description. Its content is not shown.",
                   pending: "Fetching the metadata bundle and hashing it…",
-                  unknown: `Not checked: ${verification.error?.message ?? "metadata bundle unavailable"}.`,
+                  unknown: withheld
+                    ? "Not checked: the description holding its hash did not check out first."
+                    : `Not checked: ${verification.error?.message ?? "metadata bundle unavailable"}.`,
                   none: state.data.description
                     ? "Free-text label, no metadata bundle: the name is what the issuer typed."
                     : "Nothing to check until the description is known.",
@@ -479,7 +622,7 @@ export function AssetDetail({
             <h2 className={sectionTitle}>Share</h2>
             <AssetShare
               assetId={assetId}
-              digest={identity.data?.matches ? identity.data.derived.assetDigest : undefined}
+              digest={identity.status === "ok" ? identity.derived.assetDigest : undefined}
             />
           </section>
 
@@ -499,24 +642,25 @@ export function AssetDetail({
               )}
               {/* Shown only once this browser derived them from the same
                   inputs as the asset id it just matched: never the registry's
-                  word. The digest is the 64-byte name ZIP 227 suggests
+                  word. The Asset UUID is the 64-byte name ZIP 227 suggests
                   wallets exchange (a QR code, for one). */}
-              {identity.data?.matches && (
+              {identity.status === "ok" && (
                 <>
                   <EntryRow
-                    label="Asset digest"
+                    label="Asset UUID"
                     hint="ZIP 227, BLAKE2b-512"
-                    value={identity.data.derived.assetDigest}
+                    value={identity.derived.assetDigest}
                   >
                     <p className="mt-2 max-w-prose text-[13px] leading-relaxed text-neutral-500">
-                      The compact form wallets can exchange. The asset id is this digest hashed to
-                      the curve. Derived in your browser.
+                      The compact form wallets can exchange (earlier drafts of ZIP 227 called it the
+                      Asset Digest). The asset id is this value hashed to the curve: the Asset Base.
+                      Derived in your browser.
                     </p>
                   </EntryRow>
                   <EntryRow
                     label="Description hash"
                     hint="ZIP 227, BLAKE2b-256"
-                    value={identity.data.derived.assetDescHash}
+                    value={identity.derived.assetDescHash}
                   />
                 </>
               )}
@@ -524,7 +668,17 @@ export function AssetDetail({
                 <EntryRow label="Metadata commitment" hint="SHA-256" value={envelope.sha256} />
               )}
               {state.data.description && (
-                <EntryRow label="Asset description" value={state.data.description} />
+                <EntryRow
+                  label="Asset description"
+                  hint={
+                    identity.status === "failed"
+                      ? "as served; does not derive this asset id"
+                      : withheld
+                        ? "as served; not checked"
+                        : undefined
+                  }
+                  value={state.data.description}
+                />
               )}
               {!state.data.description && <ResolveDescription assetId={assetId} />}
             </dl>

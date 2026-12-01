@@ -89,9 +89,21 @@ asset_digest    = BLAKE2b-512("ZSA-Asset-Digest", 0x00 || issuer || asset_desc_h
 asset_id        = GroupHash^Pallas("z.cash:OrchardZSA", asset_digest)   (the Asset Base)
 ```
 
+A note on ZIP 227's own terms: its **Asset Identifier** is the pair
+`(issuer, asset_desc_hash)`; the 64-byte value is its **Asset UUID**
+(`AssetUuid`; "ZSA-Asset-Digest" is only the BLAKE2b personalization,
+and earlier drafts called it the Asset Digest, hence the field name);
+and `asset_id` here is the 32-byte encoding of the **Asset Base**.
+
 `asset_id` is what the chain, this API and the console URLs use. The
-64-byte `asset_digest` is the compact form ZIP 227 suggests wallets
-exchange (a QR code, for one). The reference console derives all
+64-byte `asset_digest` (the Asset UUID) is the compact form ZIP 227
+suggests wallets exchange (a QR code, for one).
+
+Names are not identities. Two issuers can seal the same name, and ZIP 227
+tells wallets not to display a description alone as an asset's name. A
+client showing a sealed name should show the issuer key with it (the
+reference console shows a short form of it next to every name) and
+should warn when several assets carry the same name. The reference console derives all
 three in the reader's browser and shows the digest and description hash
 only once the id it derived matches the one requested, so none of them is
 taken from the registry.

@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Mirror a Cachet registry, verifying every byte against the chain.
+"""Mirror a Cachet registry, re-hashing every byte it serves.
 
-A registry can withhold; it can never lie. This script is how you check
-that for yourself: it downloads a registry's signed snapshot and every
-metadata bundle it references, and re-derives each hash locally. Nothing
-here trusts the server it is talking to -- a modified bundle fails its
-hash and is refused, a tampered snapshot fails its digest.
+This script downloads a registry's signed snapshot and every metadata
+bundle it references, and re-derives each hash locally: a modified bundle
+fails its hash and is refused, a tampered snapshot fails its digest.
+
+What it checks, and what it does not:
+
+- The snapshot's signature, against the operator key you pin with
+  `--expect-key` (the key for cachetzec.com is built in). A key taken
+  from the same response it signs would prove nothing: a hostile server
+  signs with its own.
+- Every bundle, against the SHA-256 inside the asset description that
+  references it.
+- Not the descriptions themselves: each one derives its asset id under
+  ZIP 227 (a Pallas hash-to-curve this standard-library script does not
+  implement). The snapshot vouches for them under the operator's key; the
+  console's asset page and the verify engine check them against the chain.
 
     python scripts/mirror.py                       # mirror cachetzec.com
     python scripts/mirror.py --api https://your.instance --out ./mirror
@@ -37,6 +48,12 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_API = "https://api.cachetzec.com"
+# The public instance's snapshot key, as published out of band (README,
+# this repository). Any other instance: pass its operator's key with
+# --expect-key, from somewhere other than the instance itself.
+KNOWN_KEYS = {
+    DEFAULT_API: "675252079a5bed76ccc48fb65c7dddb0cf7d072e4fed609fcafcf40be4e0e13f",
+}
 # The registry serves public data; pace requests so a mirror never looks
 # like a flood to the instance's rate limiter.
 REQUEST_PAUSE_SECONDS = 0.1
@@ -112,8 +129,14 @@ def fetch(api: str, path: str, timeout: int = 30) -> bytes:
         raise MirrorError(f"{path}: {error}") from error
 
 
-def verify_signature(snapshot: dict) -> str:
+def verify_signature(snapshot: dict, expected_key: str | None) -> str:
     """Check the operator's Ed25519 signature when we can, and say so."""
+    served_key = str(snapshot.get("public_key", "")).lower()
+    if expected_key is not None and served_key != expected_key.lower():
+        raise MirrorError(
+            f"snapshot signed by key {printable(served_key, 16)}..., "
+            f"expected {expected_key[:16]}... -- refusing to mirror"
+        )
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -128,7 +151,9 @@ def verify_signature(snapshot: dict) -> str:
             bytes.fromhex(snapshot["signature"]),
             SNAPSHOT_DOMAIN + bytes.fromhex(snapshot["sha256"]),
         )
-        return "VALID"
+        if expected_key is None:
+            return "valid, but under a key this script was not told to expect (--expect-key)"
+        return "VALID (pinned key)"
     except InvalidSignature:
         raise MirrorError("snapshot signature is INVALID -- refusing to mirror")
 
@@ -139,11 +164,22 @@ def main() -> int:
     parser.add_argument("--out", default="mirror", help="output directory (default ./mirror)")
     parser.add_argument("--limit", type=int, default=0, help="stop after N bundles (0 = all)")
     parser.add_argument(
+        "--expect-key",
+        default=None,
+        help="the operator's Ed25519 snapshot key (hex), obtained out of band; "
+        "built in for the default API",
+    )
+    parser.add_argument(
         "--ipfs",
         action="store_true",
         help="pin every verified bundle to the local IPFS node (needs the `ipfs` CLI)",
     )
     args = parser.parse_args()
+    expected_key = args.expect_key or KNOWN_KEYS.get(args.api.rstrip("/"))
+    if expected_key is not None and (
+        len(expected_key) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_key)
+    ):
+        raise MirrorError("--expect-key must be 64 hex characters")
 
     if args.ipfs and shutil.which("ipfs") is None:
         raise MirrorError("--ipfs needs the `ipfs` command (Kubo) on PATH, with a node initialised")
@@ -163,7 +199,7 @@ def main() -> int:
         raise MirrorError(
             f"snapshot digest mismatch: served {snapshot['sha256']}, computed {digest}"
         )
-    signature_state = verify_signature(snapshot)
+    signature_state = verify_signature(snapshot, expected_key)
 
     payload = json.loads(payload_bytes)
     (out / "snapshot.json").write_bytes(json.dumps(snapshot, indent=2).encode())
@@ -173,8 +209,10 @@ def main() -> int:
     print(f"  digest     VERIFIED ({digest[:16]}...)")
     print(f"  signature  {signature_state}  key {printable(snapshot['public_key'], 16)}...")
 
-    # 2. Every bundle the snapshot commits to, verified against the hash the
-    #    chain carries inside each asset id.
+    # 2. Every bundle the snapshot commits to, verified against the hash
+    #    inside the asset description that references it. (The description
+    #    derives the asset id under ZIP 227; this script does not recompute
+    #    that, see the module docstring.)
     wanted: dict[str, str] = {}
     for asset in payload["assets"]:
         description = asset.get("description") or ""
@@ -226,7 +264,7 @@ def main() -> int:
         print(f"  missing    {unavailable} (not served by this instance)")
 
     if failures:
-        print("\nHASH MISMATCH -- this registry served bytes that do not match the chain:")
+        print("\nHASH MISMATCH -- this registry served bytes that do not match their descriptions:")
         for failure in failures:
             print(f"  {failure}")
         return 1
@@ -243,7 +281,8 @@ def main() -> int:
         print(f"  pinned     {len(cids)} bundles on the local IPFS node, addresses confirmed")
 
     print(f"\nmirror complete in {out.resolve()}")
-    print("every byte re-hashed locally; nothing was taken on trust.")
+    print("every bundle re-hashed locally against its description; the descriptions are")
+    print("the ones the snapshot signs (check them against the chain with the verify engine).")
     return 0
 
 

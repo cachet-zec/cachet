@@ -364,6 +364,7 @@ pub(crate) async fn get_offer(
     responses(
         (status = 201, body = TakeResponse),
         (status = 409, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "Not open: taken, closed or expired"),
+        (status = 503, body = crate::error::ProblemDetails, content_type = "application/problem+json", description = "This instance is verifying as many swap proofs as it can at once (type `busy`): retry in a few seconds"),
     )
 )]
 pub(crate) async fn take_offer(
@@ -403,10 +404,23 @@ pub(crate) async fn take_offer(
     // A take holds the offer: before it does, it must be a real answer to
     // it (the maker's note spent on the offer's anchor, the proof and the
     // binding signature valid, the taker's spends signed). Verifying a
-    // proof is CPU work, kept off the async runtime.
-    let checked = tokio::task::spawn_blocking(move || cachet_swap::check_take(&offer, &take))
-        .await
-        .map_err(|_| invalid("the take could not be checked"))?;
+    // proof is CPU work, kept off the async runtime, and bounded across
+    // every client: past `proof_checks` checks at once, a take is told to
+    // retry rather than queued, so a burst of takes from many addresses
+    // cannot hold every core the API answers on. The permit goes with the
+    // work: a client that hangs up frees it when its check is done, not
+    // before.
+    let permit = state
+        .proof_checks
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::ProofChecksBusy)?;
+    let checked = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        cachet_swap::check_take(&offer, &take)
+    })
+    .await
+    .map_err(|_| invalid("the take could not be checked"))?;
     if let Err(error) = checked {
         tracing::debug!(%error, "swap board: take refused");
         return Err(invalid("the take does not answer this offer"));

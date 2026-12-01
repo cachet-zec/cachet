@@ -254,6 +254,24 @@ fn seal_only(amount: u64, finalize: bool, first_issuance: bool) -> Result<bool, 
     Ok(true)
 }
 
+/// Why an output above [`zcash_protocol::value::MAX_MONEY`] units is
+/// refused. Plain `&str`, like [`seal_only`]'s errors, so it is testable
+/// off wasm.
+const OUTPUT_LIMIT: &str = "this build can spend at most 2,100,000,000,000,000 units of an asset \
+                            per output; amounts above that are a known limit of the transaction \
+                            builder";
+
+/// The value of one Orchard output, as the transaction builder takes it.
+///
+/// The vendored builder takes every output value as `Zatoshis`, capped at
+/// ZEC's MAX_MONEY (21e6 × 1e8), while a ZSA note can carry any u64. An
+/// amount (or change) above the cap used to panic inside the engine, which
+/// takes the browser's worker down with it; it is refused here instead,
+/// before any proving.
+fn output_value(units: u64) -> Result<Zatoshis, &'static str> {
+    Zatoshis::from_u64(units).map_err(|_| OUTPUT_LIMIT)
+}
+
 #[derive(Serialize)]
 struct BuiltTx {
     /// The complete signed v6 transaction, hex-encoded, ready to relay.
@@ -726,7 +744,7 @@ pub fn build_spend_tx(
                 .add_orchard_output::<FeeError>(
                     Some(keys.orchard_ovk()),
                     recipient,
-                    Zatoshis::from_u64(amount).expect("nonzero validated amount"),
+                    output_value(amount).map_err(JsError::new)?,
                     asset,
                     MemoBytes::empty(),
                 )
@@ -745,7 +763,7 @@ pub fn build_spend_tx(
             .add_orchard_output::<FeeError>(
                 Some(keys.orchard_ovk()),
                 own_address,
-                Zatoshis::from_u64(change).expect("validated change"),
+                output_value(change).map_err(JsError::new)?,
                 asset,
                 MemoBytes::empty(),
             )
@@ -796,6 +814,20 @@ static PENDING_SWAP: std::sync::Mutex<Option<cachet_swap::PendingSwap>> =
 
 fn swap_error(error: cachet_swap::SwapError) -> JsError {
     JsError::new(&error.to_string())
+}
+
+/// Whether a swap slot's unspent notes (`held`) are the `offered` one and
+/// nothing else. Plain `&str` errors, testable off wasm.
+fn slot_holds_only(
+    held: &[cachet_swap::NoteWire],
+    offered: &cachet_swap::NoteWire,
+) -> Result<(), &'static str> {
+    match held {
+        [note] if note == offered => Ok(()),
+        [] => Err("this swap slot no longer holds the offered note: it was spent or withdrawn"),
+        [_] => Err("this swap slot holds another note than the one offered"),
+        _ => Err("this swap slot holds more than the offered note: withdraw it and fund it again"),
+    }
 }
 
 fn slot_checked(slot: u32) -> Result<u32, JsError> {
@@ -951,13 +983,35 @@ pub fn swap_countersign(
     tip_height: u32,
 ) -> Result<String, JsError> {
     let keys = Keys::from_phrase(seed_phrase)?;
+    let slot = slot_checked(slot)?;
     let offer: cachet_swap::Offer =
         serde_json::from_str(offer_json).map_err(|_| JsError::new("that is not a swap offer"))?;
     let take: cachet_swap::Take =
         serde_json::from_str(take_json).map_err(|_| JsError::new("that is not a swap answer"))?;
+    // The slot holds the offered note and nothing else, as `swap_make_offer`
+    // required when the offer was made: a signature for this slot's key is
+    // only ever a signature for that one note. The swap crate refuses a
+    // take spending a second note under the same signature; this refuses
+    // to sign at all for a slot that has more to lose, or no longer holds
+    // what it offered.
+    {
+        let guard = wallet_guard();
+        let entry = guard
+            .as_ref()
+            .filter(|entry| entry.owner == keys.default_address().to_raw_address_bytes())
+            .ok_or_else(|| JsError::new("wallet not scanned: scan the chain first"))?;
+        let held: Vec<cachet_swap::NoteWire> = entry
+            .wallet
+            .unspent_notes(SWAP_ACCOUNT_BASE + slot)
+            .map_err(|error| JsError::new(&format!("{error}")))?
+            .iter()
+            .map(|(note, _)| cachet_swap::note_to_wire(note))
+            .collect();
+        slot_holds_only(&held, &offer.note).map_err(JsError::new)?;
+    }
     let signature = cachet_swap::countersign(
         &offer,
-        &keys.swap_key(slot_checked(slot)?),
+        &keys.swap_key(slot),
         &FullViewingKey::from(&keys.spending_key()).to_ivk(Scope::External),
         &take,
         tip_height.into(),
@@ -1024,6 +1078,43 @@ mod tests {
         // sealed at zero supply.
         assert!(seal_only(0, false, false).is_err());
         assert!(seal_only(0, true, true).is_err());
+    }
+
+    #[test]
+    fn outputs_above_the_builders_cap_are_refused_not_panicked_on() {
+        use zcash_protocol::value::MAX_MONEY;
+        assert_eq!(u64::from(output_value(1).unwrap()), 1);
+        assert_eq!(u64::from(output_value(MAX_MONEY).unwrap()), MAX_MONEY);
+        assert_eq!(output_value(MAX_MONEY + 1), Err(OUTPUT_LIMIT));
+        assert_eq!(output_value(u64::MAX), Err(OUTPUT_LIMIT));
+        // The message names the cap it enforces.
+        assert_eq!(MAX_MONEY, 2_100_000_000_000_000);
+        assert!(OUTPUT_LIMIT.contains("2,100,000,000,000,000"));
+    }
+
+    #[test]
+    fn a_slot_is_countersigned_for_only_while_it_holds_just_the_offer() {
+        let note = |value: u64| cachet_swap::NoteWire {
+            recipient: "aa".into(),
+            value,
+            asset: "bb".into(),
+            rho: "cc".into(),
+            rseed: "dd".into(),
+        };
+        let offered = note(5);
+        assert_eq!(slot_holds_only(&[note(5)], &offered), Ok(()));
+        assert!(
+            slot_holds_only(&[], &offered).is_err(),
+            "spent or withdrawn"
+        );
+        assert!(
+            slot_holds_only(&[note(6)], &offered).is_err(),
+            "another note"
+        );
+        assert!(
+            slot_holds_only(&[note(5), note(7)], &offered).is_err(),
+            "more than the offer at stake"
+        );
     }
 
     #[test]

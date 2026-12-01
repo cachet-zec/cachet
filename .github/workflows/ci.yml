@@ -61,6 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NEXT_TELEMETRY_DISABLED: "1"
+      # Turborepo has its own anonymous telemetry, on unless told otherwise.
+      TURBO_TELEMETRY_DISABLED: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -122,9 +124,12 @@ jobs:
     name: E2E (console → server → regtest)
     runs-on: ubuntu-latest
     env:
-      # The QEDIT Zebra commit our stack is pinned to (ADR-000).
+      # The QEDIT Zebra commit our stack is pinned to (zsa1 line, Zebra
+      # 5.2.0; see SECURITY.md and docs/SETUP.md).
       ZEBRA_COMMIT: f0635ce96058a598ae1e7d47435a0582057f242d
       NEXT_TELEMETRY_DISABLED: "1"
+      # Turborepo has its own anonymous telemetry, on unless told otherwise.
+      TURBO_TELEMETRY_DISABLED: "1"
     services:
       postgres:
         image: postgres:17-alpine

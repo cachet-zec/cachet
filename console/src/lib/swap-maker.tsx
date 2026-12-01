@@ -18,8 +18,13 @@ type SwapMaker = {
   setListing: (listing: Listing | null) => void;
   status: string | null;
   setStatus: (status: string | null) => void;
-  /** The taker relayed the swap. */
+  /** The chain holds the swap: a block, not the board, said so. */
   done: boolean;
+  /**
+   * The offer can no longer fill (expired, or countersigned and never
+   * relayed in time): only cancelling it brings the units back.
+   */
+  stalled: boolean;
   /** The transaction this page countersigned, read from the take itself. */
   txid: string | null;
   /** The block holding it, once the chain shows it. */
@@ -46,6 +51,25 @@ function notify(body: string) {
   }
 }
 
+/** How often the maker's page asks the board and the chain. */
+const TICK_MS = 4_000;
+
+/**
+ * Blocks past the tip it was countersigned at that a swap can still land:
+ * the swap engine signs nothing that expires later than the tip plus its
+ * EXPIRY_DELTA (40) and EXPIRY_MARGIN (4), see server/crates/swap. Past
+ * that, the chain refuses it for good.
+ */
+const SWAP_EXPIRY_BLOCKS = 44;
+
+/** The block holding `txid`, or null while the chain does not show it in one. */
+export async function blockHeightOf(txid: string): Promise<number | null> {
+  const { data } = await api
+    .GET("/api/v1/transactions/{txid}", { params: { path: { txid } } })
+    .catch(() => ({ data: undefined }));
+  return typeof data?.height === "number" ? data.height : null;
+}
+
 /** Ask once, from the click that posts an offer (a user gesture). */
 export function askToNotify() {
   if (typeof Notification === "undefined" || Notification.permission !== "default") return;
@@ -62,9 +86,10 @@ export function askToNotify() {
 export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
   const { call, seed } = useBrowserWallet();
   const [madeOffer, setMadeOffer] = useState<MadeOffer | null>(null);
-  const [listing, setListing] = useState<Listing | null>(null);
+  const [listing, setListingState] = useState<Listing | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+  const [stalled, setStalled] = useState(false);
   const [txid, setTxid] = useState<string | null>(null);
   const [height, setHeight] = useState<number | null>(null);
   const [fundsVersion, setFundsVersion] = useState(0);
@@ -72,6 +97,16 @@ export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
   const answeredTake = useRef<number | null>(null);
   // Posting the offer again on a newer root (the board said it went stale).
   const reposting = useRef(false);
+  // The swap this page countersigned, and the tip it signed at: from then
+  // on only the chain says how the offer ended. Kept outside the answering
+  // loop, so a restart of the loop does not forget it.
+  const countersigned = useRef<{ txid: string | null; tip: number } | null>(null);
+
+  // A new listing, or none, starts with nothing stalled.
+  const setListing = (next: Listing | null) => {
+    setStalled(false);
+    setListingState(next);
+  };
 
   const clear = () => {
     setMadeOffer(null);
@@ -81,6 +116,7 @@ export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
     setTxid(null);
     setHeight(null);
     answeredTake.current = null;
+    countersigned.current = null;
   };
 
   // Another seed is another wallet: its offer is not this one.
@@ -94,30 +130,67 @@ export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
     const headers = { "x-swap-token": listing.token };
     const path = { id: listing.id };
     let stopped = false;
-    let signedTxid: string | null = null;
-    // The chain, not the board, says where the swap landed.
-    const waitForBlock = async (id: string) => {
-      for (let attempt = 0; attempt < 30; attempt++) {
-        const { data } = await api
-          .GET("/api/v1/transactions/{txid}", { params: { path: { txid: id } } })
-          .catch(() => ({ data: undefined }));
-        if (typeof data?.height === "number") {
-          setHeight(data.height);
-          return;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 5_000));
-      }
+    // Nothing more can happen to the offer without the maker: say what,
+    // and point at the Cancel that brings the units back.
+    const stall = (message: string) => {
+      stopped = true;
+      setStalled(true);
+      setStatus(message);
+      notify(message);
     };
-    const tick = async () => {
-      const board = await api.GET("/api/v1/swaps/{id}", { params: { path } });
-      if (board.data?.status === "closed") {
+    // Once countersigned, the board is no witness: `closed` is the taker's
+    // word, and a taker can close without ever relaying. The chain says
+    // whether the swap landed, and its tip says when it no longer can.
+    const follow = async (signed: { txid: string | null; tip: number }) => {
+      // The tip first: a block at or below it that holds the swap is then
+      // seen by the lookup that follows.
+      const chain = await api.GET("/api/v1/chain");
+      if (chain.error) throw new Error(problemMessage(chain.error));
+      const landedAt = signed.txid ? await blockHeightOf(signed.txid) : null;
+      if (landedAt !== null) {
         stopped = true;
+        setHeight(landedAt);
         setStatus("Swapped in one transaction.");
         setDone(true);
         setUnseen((count) => count + 1);
         setFundsVersion((version) => version + 1);
-        notify("Your offer was filled: the swap landed in one transaction.");
-        if (signedTxid) void waitForBlock(signedTxid);
+        notify(`Your offer was filled: the swap is in block ${landedAt.toLocaleString("en-US")}.`);
+        return;
+      }
+      if (chain.data.tip_height > signed.tip + SWAP_EXPIRY_BLOCKS) {
+        stall(
+          signed.txid
+            ? "The taker never relayed the countersigned swap, and it has expired: nothing moved. Cancel the offer to get the units back."
+            : "The countersigned swap has expired, and this page could not read its transaction id to see whether it landed first. Scan your holdings: units still in the swap slot mean it did not, and Cancel brings them back.",
+        );
+        return;
+      }
+      const board = await api.GET("/api/v1/swaps/{id}", { params: { path } });
+      setStatus(
+        board.data?.status === "closed"
+          ? "Countersigned; waiting for the swap on chain…"
+          : "Countersigned. Waiting for the taker to relay the swap…",
+      );
+    };
+    const tick = async () => {
+      const signed = countersigned.current;
+      if (signed) {
+        await follow(signed);
+        return;
+      }
+      const board = await api.GET("/api/v1/swaps/{id}", { params: { path } });
+      // Closed or expired before this page countersigned anything: no swap
+      // can have happened, and nobody can take the offer any more.
+      if (board.data?.status === "closed") {
+        stall(
+          "The board closed this offer before this page countersigned anything: nothing was swapped. Cancel it to get the units back.",
+        );
+        return;
+      }
+      if (board.data?.status === "expired" || board.response.status === 404) {
+        stall(
+          "Your offer expired on the board before anyone took it: nothing was swapped. Cancel it to get the units back.",
+        );
         return;
       }
       // Takers' wallets build on the roots of their last 100 blocks: an
@@ -148,11 +221,11 @@ export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
           stopped = true;
           answeredTake.current = null;
           setMadeOffer({ slot: madeOffer.slot, json });
-          setListing({ id: posted.data.id, token: posted.data.maker_token });
+          setStalled(false);
+          setListingState({ id: posted.data.id, token: posted.data.maker_token });
           setStatus("Listed again on a recent block. Takers are answered from this tab.");
         } catch (failure) {
-          stopped = true;
-          setStatus(
+          stall(
             `Your offer got too old for takers, and posting it again failed (${failure instanceof Error ? failure.message : String(failure)}). Cancel it to get the units back.`,
           );
         } finally {
@@ -189,9 +262,10 @@ export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
         if (posted.error) throw new Error(problemMessage(posted.error));
         // The id the swap will have: a v6 txid leaves proofs and
         // signatures out, so the take already fixes it.
-        signedTxid = await call<string>("swap_take_txid", { take: take.data.take }).catch(
+        const signedTxid = await call<string>("swap_take_txid", { take: take.data.take }).catch(
           () => null,
         );
+        countersigned.current = { txid: signedTxid, tip: chain.data.tip_height };
         setTxid(signedTxid);
         setStatus("Countersigned. Waiting for the taker to relay the swap…");
       } catch (refusal) {
@@ -205,15 +279,31 @@ export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
         );
       }
     };
-    const timer = setInterval(() => {
-      if (!stopped)
-        void tick().catch((failure: unknown) =>
-          setStatus(
-            `Listed, but the board is unreachable right now (${failure instanceof Error ? failure.message : String(failure)}). Retrying…`,
-          ),
-        );
-    }, 4_000);
-    return () => clearInterval(timer);
+    // One pass at a time: the next is scheduled when this one is over, so a
+    // slow countersignature or chain answer never runs beside another.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const next = () => {
+      timer = setTimeout(async () => {
+        try {
+          await tick();
+        } catch (failure) {
+          if (!stopped) {
+            const reason = failure instanceof Error ? failure.message : String(failure);
+            setStatus(
+              countersigned.current
+                ? `Countersigned, but the registry is unreachable right now (${reason}). Retrying…`
+                : `Listed, but the board is unreachable right now (${reason}). Retrying…`,
+            );
+          }
+        }
+        if (!stopped) next();
+      }, TICK_MS);
+    };
+    next();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [listing, madeOffer, call, seed]);
 
   // Leaving with an offer up takes it off the board: say so before.
@@ -236,6 +326,7 @@ export function SwapMakerProvider({ children }: { children: React.ReactNode }) {
         status,
         setStatus,
         done,
+        stalled,
         txid,
         height,
         clear,

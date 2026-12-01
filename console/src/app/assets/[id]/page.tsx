@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 
 import { AssetDetail } from "@/components/asset-detail";
 import { apiBaseUrl } from "@/lib/api";
+import { ISSUER_KEY, issuerFingerprint } from "@/lib/issuer";
 import { pageMetadata } from "@/lib/seo";
 
 /**
@@ -33,18 +34,32 @@ export async function generateMetadata({
     if (!response.ok) return fallback;
     const asset = (await response.json()) as {
       display_name?: string | null;
+      name_source?: string | null;
+      issuer?: string | null;
       total_supply?: string | number;
       finalized?: boolean;
     };
     if (!asset.display_name) return fallback;
     const state = asset.finalized ? "sealed forever" : "open supply";
+    // The registry's word, said as such: nothing here was checked. The page
+    // derives the asset id in the reader's browser; a link preview cannot.
+    const label = asset.name_source === "free_text";
+    const issuer =
+      asset.issuer && ISSUER_KEY.test(asset.issuer)
+        ? ` Issuer key ${issuerFingerprint(asset.issuer)}.`
+        : "";
     return pageMetadata({
       card: {
         url: `${path}/opengraph-image`,
-        alt: `${asset.display_name}, a Zcash Shielded Asset`,
+        alt: label
+          ? `${asset.display_name}, an unverified label on a Zcash Shielded Asset`
+          : `${asset.display_name}, a Zcash Shielded Asset`,
       },
       title: `${asset.display_name} · Cachet`,
-      description: `A Zcash Shielded Asset on the public ZSA testnet. Supply ${String(asset.total_supply ?? "?")}, ${state}. Metadata sealed into the asset id and verified in your browser.`,
+      description:
+        `A Zcash Shielded Asset on the public ZSA testnet. Supply ${String(asset.total_supply ?? "?")}, ${state}.${issuer} ` +
+        (label ? "Its name is a free-text label its issuer typed, not a sealed name. " : "") +
+        "Open the page to derive the asset id from the issuer key and the description in your browser.",
       path,
     });
   } catch {

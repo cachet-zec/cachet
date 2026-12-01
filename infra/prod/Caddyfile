@@ -1,6 +1,28 @@
 # TLS termination for the Cachet public instance. Caddy provisions and
 # renews Let's Encrypt certificates automatically once DNS points here.
 # `encode` compresses responses (the 4 MB mint-engine wasm ships as ~1.6 MB).
+
+# No access log is configured, but Caddy's default logger still writes an
+# error line for a failed request (a 502 while a container restarts, say),
+# and that line carries the whole request: the client's address, port and
+# headers. They are deleted before the line is written, so the proxy keeps
+# the promise the server keeps (docs/PRIVACY.md P2): status, error and
+# path stay for diagnosis, nothing that names a visitor does. The filter
+# needs Caddy 2.8 or later.
+{
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>remote_ip delete
+				request>remote_port delete
+				request>client_ip delete
+				request>headers delete
+			}
+		}
+	}
+}
+
 cachetzec.com {
 	encode zstd gzip
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"

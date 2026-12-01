@@ -270,17 +270,27 @@ async fn the_database_answers_what_the_reference_answers() {
         let with_image = index
             .put(br#"{"name":"A","image_data_uri":"data:image/png;base64,AAAA"}"#.to_vec())
             .await
-            .expect("put");
+            .expect("put")
+            .sha256;
         let without = index
             .put(br#"{"name":"B","image_data_uri":null}"#.to_vec())
             .await
-            .expect("put");
+            .expect("put")
+            .sha256;
         let visible = index
             .visible_image_hashes(&[with_image, without, [0x42; 32]])
             .await
             .expect("visible");
         assert!(visible.contains(&with_image));
         assert_eq!(visible.len(), 1);
+        // Stored again, the same bytes add nothing (the orphan gauge
+        // counts only what a put really added).
+        let again = index
+            .put(br#"{"name":"B","image_data_uri":null}"#.to_vec())
+            .await
+            .expect("put");
+        assert_eq!(again.sha256, without);
+        assert!(!again.added);
     }
 
     // The swap board: one take holds an offer; the hold lapses; an answer

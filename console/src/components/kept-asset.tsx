@@ -7,7 +7,7 @@ import { CopyButton } from "@/components/copy-button";
 import { SealedText } from "@/components/sealed-text";
 import { envelopeHash, fetchKept, loadSealedContent } from "@/lib/kept";
 import { safeImageDataUri, sealedName } from "@/lib/sealed-name";
-import { primaryButton } from "@/lib/ui";
+import { primaryButton, stampNotable } from "@/lib/ui";
 
 /**
  * Shown where an asset used to be. The chain this registry follows does
@@ -16,7 +16,9 @@ import { primaryButton } from "@/lib/ui";
  *
  * When the registry keeps nothing for this id, the page's own "not found"
  * (`fallback`) says all there is to say. What is shown was hashed in this
- * browser against the kept description first.
+ * browser against the kept description first, but the kept description is
+ * not derived back to the asset id (no issuer key on chain to do it with):
+ * the page says so.
  */
 export function KeptAsset({
   assetId,
@@ -57,6 +59,22 @@ export function KeptAsset({
         {/* read here from the kept description, cleaned; never the registry's own field */}
         {sealedName(kept.data.description).name}
       </h1>
+      {/* Nothing on chain, so no issuer key to derive the asset id from:
+          unlike an asset page, this one cannot tie what it shows to the id. */}
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <span
+          data-testid="kept-not-derived"
+          className={stampNotable}
+          title="The asset id was not recomputed from this content: there is no issuer key on this chain to recompute it with."
+        >
+          as kept by this registry; not re-derived
+        </span>
+      </div>
+      <p className="mt-3 max-w-prose text-sm leading-relaxed text-neutral-400">
+        Name, text and image are the registry&apos;s word. Any text and image do hash to the kept
+        description, but nothing here derives that description back to this asset id: there is no
+        issuer key on this chain to do it with.
+      </p>
       <p className="mt-4 max-w-prose text-base leading-relaxed text-neutral-300">
         The test network was reset, and a reset takes every asset with it. This registry kept what
         was sealed into this asset&apos;s id. Minted again with the same seed, this content gives

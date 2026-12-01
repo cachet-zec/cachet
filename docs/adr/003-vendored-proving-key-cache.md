@@ -2,6 +2,10 @@
 
 Date: 2026-08-30. Status: accepted.
 
+> Since 0.6.0 the vendored snapshot is QED-it rev `c5c232db`
+> (`zcash_primitives` 0.28), not `0ea73754`; the patch is unchanged. The
+> repository has been public since, so the "public debut" below is past.
+
 ## Context
 
 `zcash_primitives::transaction::builder::Builder::build()` constructs the

@@ -18,11 +18,8 @@ git clone https://github.com/QED-it/zebra.git qedit-zebra
 cd qedit-zebra
 git checkout f0635ce96058a598ae1e7d47435a0582057f242d   # CI-pinned ZSA commit (zsa1, Zebra 5.2.0 line)
 
-# REQUIRED until fixed upstream (see docs/upstream/zebra-nu7-panic-issue.md):
-# without this, zebrad aborts ~10s after the NU7 activation block is mined
-# and the ephemeral chain resets to genesis.
-sed -i 's/Version(170_140)/Version(170_150)/' zebra-network/src/constants.rs
-
+# No patch needed on this commit: the protocol-version crash older
+# commits had is fixed upstream (docs/upstream/zebra-nu7-panic-issue.md).
 docker build -t qedit/zebra-regtest-txv6 -f testnet-single-node-deploy/dockerfile .
 ```
 
@@ -114,7 +111,7 @@ uploads a minute, 10 relays a minute and 8 relays in flight per client,
 429 beyond),
 `CACHET_RELAY_BREAKER` (relays the node accepts per five minutes
 before the instance pauses its own write paths, default 40, `0`
-disables; one client lands at most half of it in that time, 429
+disables; one client lands at most a quarter of it in that time, 429
 beyond, so the pause is never one address's to cause) with
 `CACHET_RELAY_BREAKER_PAUSE_SECS` (how long, default
 1800; the operator can resume earlier), `CACHET_SYNC_INTERVAL_SECS`
@@ -131,7 +128,11 @@ chain resets), and `CACHET_FEATURED_ASSETS`
 baked into the console at build time by `deploy.sh`, so it is editorial
 for the landing only and the console keeps listing everything). The console
 builds with `NEXT_TELEMETRY_DISABLED=1` (CI and the prod image both set
-it; Next.js telemetry is off).
+it; Next.js telemetry is off). Turborepo, which runs the workspace
+scripts (`pnpm build`, `pnpm lint`, ...), has telemetry of its own: CI
+sets `TURBO_TELEMETRY_DISABLED=1`; locally, run
+`pnpm exec turbo telemetry disable` once (the prod image builds the
+console without Turborepo).
 
 The asset registry cache connects to Postgres via `CACHET_DATABASE_URL`
 (default matches docker-compose:

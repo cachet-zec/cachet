@@ -24,6 +24,10 @@ protocol targets a post-NU7 network upgrade. The dominant engineering risk is
    `cachet-api` is testable against an in-memory backend.
 
 3. **`cachet-chain` is the only crate allowed to depend on QED-it forks.**
+   _(Since then the boundary has widened to the protocol crates: `notes`,
+   `swap` and the two wasm engines import the forks too, and the API
+   reaches them through `chain` and `swap`. `domain` and `index` still
+   never see them. See the README's "protocol boundary".)_
    Every QEDIT dependency is pinned to an **exact git rev**, mirroring the
    `[patch.crates-io]` set of `zcash_tx_tool` (captured in ADR-000). Bumping
    a rev is always its own PR, titled `chore(chain): bump qedit stack to

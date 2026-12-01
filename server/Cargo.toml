@@ -59,10 +59,12 @@ utoipa-swagger-ui = { version = "9", features = ["axum"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# The chain crate is the ONLY place QEDIT forks may be imported (see ADR-001).
-# The [patch.crates-io] section below redirects the protocol crates to the
-# QED-it forks at exact revs, mirroring zcash_tx_tool @ 655298f (ADR-000).
-# Bumping any rev is its own PR: `chore(chain): bump qedit stack to <rev>`.
+# Only the protocol crates (chain, notes, swap, mint-engine, verify-engine)
+# import the QEDIT forks (README "protocol boundary", ADR-001). The
+# [patch.crates-io] section below redirects the protocol crates to QEDIT's
+# zsa1 line: orchard and librustzcash vendored at a stated rev with a listed
+# patch, the rest pinned by exact git rev. Bumping any rev is its own PR:
+# `chore(chain): bump qedit stack to <rev>`.
 
 [workspace.dependencies.orchard]
 version = "0.14.0"

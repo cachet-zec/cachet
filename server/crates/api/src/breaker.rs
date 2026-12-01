@@ -76,12 +76,19 @@ impl Breaker {
         self.threshold
     }
 
-    /// Relays one client may land per window: half the threshold, and
-    /// never more than the threshold itself however low an operator sets
-    /// it, so no address trips the breaker alone whatever it sends. `None`
-    /// when the breaker is disabled: there is no threshold to stay under.
+    /// Relays one client may land per window: a quarter of the threshold
+    /// (ten of the default forty), and at least one however low an
+    /// operator sets it. With half, three addresses together paused the
+    /// instance for everyone; with a quarter it takes five. An eighth would
+    /// take nine, but five relays in five minutes is less than one visitor
+    /// uses trying the console (mint, transfer, burn, a swap), so the share
+    /// stays a quarter and a busier instance raises its threshold
+    /// (`CACHET_RELAY_BREAKER`). A share is never more than the
+    /// threshold itself, so no address trips the breaker alone whatever it
+    /// sends. `None` when the breaker is disabled: there is no threshold to
+    /// stay under.
     pub fn client_share(&self) -> Option<u32> {
-        (self.threshold > 0).then(|| (self.threshold / 2).max(1))
+        (self.threshold > 0).then(|| (self.threshold / 4).max(1))
     }
 
     /// Count one relay the node accepted. Returns the trip when this relay
@@ -193,7 +200,19 @@ mod tests {
     #[test]
     fn a_client_landing_its_whole_share_never_trips_the_breaker() {
         let share = |threshold| Breaker::new(threshold, DEFAULT_PAUSE).client_share();
-        assert_eq!(share(DEFAULT_RELAYS_PER_WINDOW), Some(20), "half of it");
+        assert_eq!(
+            share(DEFAULT_RELAYS_PER_WINDOW),
+            Some(10),
+            "a quarter of it"
+        );
+        assert_eq!(share(3), Some(1), "never zero");
+        // At the default, four addresses landing their whole share stay
+        // under the threshold: pausing the instance takes a fifth.
+        let breaker = Breaker::new(DEFAULT_RELAYS_PER_WINDOW, DEFAULT_PAUSE);
+        for _ in 0..4 * breaker.client_share().unwrap() {
+            assert!(breaker.record().is_none());
+        }
+        assert!(breaker.record().is_some(), "one more relay trips it");
         // Whatever an operator sets, a share is at least one relay and
         // landing all of it does not trip the breaker.
         for threshold in 1..=200 {

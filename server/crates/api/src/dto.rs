@@ -71,7 +71,18 @@ pub struct RawBlockResponse {
     /// Every transaction of the block (coinbase included), raw hex. Order
     /// matters: client-side note scanning must append commitments in
     /// exactly this order.
-    pub txs: Vec<String>,
+    // Shared with the backend's block cache: a page is serialized from
+    // the cached transactions, never copied out of the cache first.
+    #[serde(serialize_with = "serialize_txs")]
+    #[schema(value_type = Vec<String>)]
+    pub txs: std::sync::Arc<[String]>,
+}
+
+fn serialize_txs<S: serde::Serializer>(
+    txs: &std::sync::Arc<[String]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(txs.iter())
 }
 
 /// A page of raw blocks for client-side note scanning. Public chain data,
@@ -554,10 +565,11 @@ pub struct MetadataUploadRequest {
     pub name: String,
     /// Long-form description (≤ 4096 bytes), stored in the bundle only.
     pub description: Option<String>,
-    /// Embedded image as a base64 data URI (png/jpeg/webp/gif, ≤ ~400 KB).
+    /// Embedded image as a base64 data URI (png/jpeg/webp/gif, ≤ 256,000
+    /// bytes, prefix included).
     pub image_data_uri: Option<String>,
-    /// Optional issuer link.
-    #[schema(example = "https://example.com")]
+    /// Optional issuer link, http(s), ≤ 2048 bytes.
+    #[schema(example = "https://example.com", max_length = 2048)]
     pub external_url: Option<String>,
 }
 

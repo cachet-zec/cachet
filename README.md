@@ -19,7 +19,8 @@ balances and transfers stay shielded, as Zcash intends.
 (public ZSA testnet, read-only + browser minting)
 
 **Working paper:** [cachetzec.com/cachet-whitepaper.pdf](https://cachetzec.com/cachet-whitepaper.pdf)
-(measured claims only, PDF in [docs/whitepaper](docs/whitepaper))
+(measured claims only, PDF in [docs/whitepaper](docs/whitepaper), with
+the [errata for v1.6](docs/whitepaper/README.md#errata-for-v16))
 
 > **Honest scope.** ZSA (ZIPs 226/227) is not on Zcash mainnet and is not
 > part of NU7. Mainnet has had a v6 transaction format since NU6.3
@@ -33,6 +34,11 @@ balances and transfers stay shielded, as Zcash intends.
 > is a separate network that Cachet does not target. Cachet is therefore **production-grade engineering around a
 > testnet-grade product**, built so the tooling exists if the protocol
 > ships. No mainnet claims are made.
+>
+> A note on names: QEDIT's forks call the upgrade that activates
+> OrchardZSA on their chain `Nu7` (`BranchId::Nu7`,
+> `zcash_unstable="nu7"`), so the code does too. That is not mainnet
+> NU7 (ZIP 259), which activated in November 2026 without ZSA.
 
 ## What it does
 
@@ -56,9 +62,11 @@ balances and transfers stay shielded, as Zcash intends.
   registry shows exactly what the chain shows, nothing more. `/tx/<txid>`
   (`GET /api/v1/transactions/{txid}`) decodes any transaction's public parts:
   what it issues, burns or seals, and how many shielded actions it carries.
-- **Identify** — every asset page derives, in the browser, the asset id, the
-  64-byte Asset Digest and the description hash from the issuer key and the
-  description (ZIP 227), and shares the asset by link or QR code. Test
+- **Identify** — every asset page derives, in the browser, the asset id
+  (the 32-byte encoding of ZIP 227's Asset Base), the 64-byte Asset UUID
+  and the description hash from the issuer key and the description, and
+  shares the asset by link or QR code. Names are not unique: anyone can
+  seal any name, so every name is shown with its issuer's key. Test
   vectors for other wallets and explorers live in
   [packages/registry-spec/vectors](packages/registry-spec/vectors/zip227-identity.json).
 - **Discover** — the registry lists every asset on the chain, as a list or a
@@ -100,9 +108,9 @@ balances and transfers stay shielded, as Zcash intends.
   deterministic payload sealed under the operator's Ed25519 key
   (`cachet-server --generate-snapshot-key`); any mirror can serve the
   file, any client can verify it — `python scripts/mirror.py` pulls the
-  snapshot and every referenced bundle, re-hashing each one locally, so
-  mirroring this registry never requires trusting it. Format +
-  verification procedure in
+  snapshot, checks its signature against the operator key you pin, and
+  re-hashes every referenced bundle locally; the asset pages check each
+  description against its asset id. Format + verification procedure in
   [packages/registry-spec](packages/registry-spec/README.md).
 - **Moderate honestly** — an operator denylist (`cachet-server moderate`
   over SSH, or the token-gated `/admin` page when `CACHET_ADMIN_TOKEN`
@@ -161,7 +169,7 @@ lines are structural:
 console/                 Next.js console: landing, mint studio, registry, asset pages, swaps
 server/crates/domain     Pure business types — no chain, no I/O
 server/crates/notes      Shared Orchard note tracking (server wallet + browser wallet)
-server/crates/chain      The ONLY crate that touches the QEDIT protocol forks
+server/crates/chain      Node RPC, indexer and server wallet on the QEDIT protocol forks
 server/crates/index      Postgres: the chain-derived cache, plus what the chain cannot rebuild
 server/crates/api        axum HTTP API, OpenAPI generated from code
 server/crates/swap       Atomic two-party swaps in one OrchardZSA bundle (pure logic, also in the wasm)
@@ -179,10 +187,12 @@ docs/whitepaper          The working paper (generated PDF, measured claims only)
 
 Two rules carry the design (see [docs/adr/001](docs/adr/001-architecture.md)):
 
-1. **The chain boundary.** `cachet-chain` is the only crate allowed to depend
-   on the alpha QEDIT forks (orchard/librustzcash with ZSA support), pinned
-   by exact git rev. When upstream breaks, one crate changes; the domain, the
-   API contract, and the console do not.
+1. **The protocol boundary.** The alpha QEDIT forks (orchard/librustzcash
+   with ZSA support, vendored or pinned by exact rev) are imported only by
+   the protocol crates: `chain`, `notes`, `swap` and the two wasm engines.
+   `domain` and `index` never see them, and the API's own code reaches them
+   only through `chain` and `swap`. When upstream breaks, those crates
+   change; the domain, the API contract and the console do not.
 2. **One source of truth per direction.** The chain is the source of truth
    for state — Postgres holds reconstructible derivations, plus the three
    tables it cannot rebuild (the description journal, the content-addressed

@@ -137,8 +137,9 @@ pub struct OrchardZsaBackend {
     relay_lock: tokio::sync::Mutex<()>,
     /// Immutable-block page cache for `raw_transactions`: heights at least
     /// `REORG_MARGIN` below the tip never change, so each is fetched from
-    /// the node exactly once per process. Cleared when the chain resets
-    /// under us (tip below a cached height — routine on regtest).
+    /// the node once while it is held. Bounded in bytes (see
+    /// [`DEFAULT_BLOCK_CACHE_BYTES`]). Cleared when the chain resets under
+    /// us (tip below a cached height — routine on regtest).
     block_cache: tokio::sync::RwLock<BlockCache>,
     /// Recent Orchard roots by height, with each block's hash, for
     /// `recent_anchors`; refreshed at most every few seconds.
@@ -156,12 +157,101 @@ struct AnchorCache {
     answer: Option<std::sync::Arc<crate::RecentAnchors>>,
 }
 
-/// Cached raw transactions by height, plus the highest height ever cached
-/// (for chain-reset detection).
-#[derive(Default)]
+/// Memory the block page cache may hold by default: 96 MiB, a fifth of the
+/// public instance's 512 MiB container. `CACHET_BLOCK_CACHE_MB` sets it
+/// (read by the server binary; `0` caches nothing, every page then comes
+/// from the node). The cache used to have no bound and was filled from
+/// height 1: memory that grew with the chain, until the container died.
+pub const DEFAULT_BLOCK_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
+/// What one `raw_transactions` page may hold, in hex: about 4 MiB, never
+/// less than one block. A hundred blocks can be a hundred full blocks;
+/// this keeps what one request costs the instance (and its memory, while
+/// the page is serialized) the same whatever the chain carries.
+const RAW_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Cached raw transactions by height, within a memory budget, plus the
+/// highest height ever cached (for chain-reset detection).
+///
+/// Past the budget the lowest heights go first: wallets read the newest
+/// blocks the most (a wallet born now starts at the tip), and a block is
+/// only ever kept at the expense of older ones, never of newer ones. The
+/// warm-up fills it from the tip down for the same reason, and stops where
+/// the budget does (see `warm_block_cache`).
 struct BlockCache {
-    blocks: std::collections::HashMap<u64, Vec<String>>,
+    blocks: std::collections::BTreeMap<u64, std::sync::Arc<[String]>>,
     max_height: u64,
+    /// What the cached blocks cost, as [`block_cost`] counts it.
+    bytes: usize,
+    budget: usize,
+}
+
+/// What a block costs the cache: its transactions' hex, and the small
+/// fixed overheads of a `String` each and an entry, so that a chain of
+/// near-empty blocks is bounded too.
+fn block_cost(txs: &[String]) -> usize {
+    const ENTRY_OVERHEAD: usize = 64;
+    ENTRY_OVERHEAD
+        + txs
+            .iter()
+            .map(|tx| tx.len() + std::mem::size_of::<String>())
+            .sum::<usize>()
+}
+
+impl BlockCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            blocks: Default::default(),
+            max_height: 0,
+            bytes: 0,
+            budget,
+        }
+    }
+
+    /// Forget everything (a reset), keeping the budget.
+    fn clear(&mut self) {
+        *self = Self::new(self.budget);
+    }
+
+    /// Whether a block at `height` could be kept: there is room left for a
+    /// block of the average size held so far, or an older block to make
+    /// room. Asked before fetching, so a full cache costs the warm-up no
+    /// fetch of a block it would only drop.
+    fn has_room_for(&self, height: u64) -> bool {
+        let average = self.bytes / self.blocks.len().max(1);
+        self.bytes + average.max(1) <= self.budget
+            || self
+                .blocks
+                .first_key_value()
+                .is_some_and(|(lowest, _)| *lowest < height)
+    }
+
+    /// Keep a block, making room from the oldest heights below it if the
+    /// budget needs it. `false` when it cannot stay: larger than the room
+    /// that older blocks could free.
+    fn insert(&mut self, height: u64, txs: std::sync::Arc<[String]>) -> bool {
+        let cost = block_cost(&txs);
+        if cost > self.budget {
+            return false;
+        }
+        if let Some(previous) = self.blocks.remove(&height) {
+            self.bytes -= block_cost(&previous);
+        }
+        while self.bytes + cost > self.budget {
+            match self.blocks.first_key_value() {
+                Some((lowest, _)) if *lowest < height => {
+                    if let Some((_, evicted)) = self.blocks.pop_first() {
+                        self.bytes -= block_cost(&evicted);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        self.blocks.insert(height, txs);
+        self.bytes += cost;
+        self.max_height = self.max_height.max(height);
+        true
+    }
 }
 
 /// Blocks fewer than this many confirmations below the tip are served
@@ -201,7 +291,7 @@ impl OrchardZsaBackend {
             chain_info_cache: std::sync::Mutex::new(None),
             wallet_cache: tokio::sync::Mutex::new(None),
             relay_lock: tokio::sync::Mutex::new(()),
-            block_cache: tokio::sync::RwLock::new(BlockCache::default()),
+            block_cache: tokio::sync::RwLock::new(BlockCache::new(DEFAULT_BLOCK_CACHE_BYTES)),
             anchor_cache: tokio::sync::Mutex::new(AnchorCache::default()),
             anchors_stale: std::sync::atomic::AtomicBool::new(false),
         })
@@ -219,32 +309,81 @@ impl OrchardZsaBackend {
         self.scan_start_height = height.max(1);
     }
 
+    /// Set the block page cache's memory budget, in bytes (default
+    /// [`DEFAULT_BLOCK_CACHE_BYTES`]; `0` caches nothing).
+    pub fn with_block_cache_budget(mut self, bytes: usize) -> Self {
+        self.block_cache = tokio::sync::RwLock::new(BlockCache::new(bytes));
+        self
+    }
+
     /// Fill the immutable-block page cache up to the reorg margin, so the
-    /// FIRST wallet scan of any visitor is as fast as a repeat one. The
-    /// first pass after boot walks the whole chain (RPC-bound); later
-    /// passes only fetch blocks the cache does not hold yet — pages
-    /// already cached cost memory reads, not node RPCs.
+    /// FIRST wallet scan of any visitor is as fast as a repeat one.
+    ///
+    /// From the newest block down, and only as far as the budget goes: the
+    /// newest blocks are the ones wallets read, and once the cache is full
+    /// an older block could only push out a newer one. Each pass fetches
+    /// what the cache lacks from the cutoff down (the first pass after boot
+    /// is RPC-bound; later ones mostly find the new blocks), then stops at
+    /// the first block it could not keep, so a full cache costs a pass a
+    /// walk through memory and at most one node fetch, never the chain.
     pub async fn warm_block_cache(&self) -> Result<(), ChainError> {
-        let tip_height = self.chain_info_inner().await?.tip_height;
+        let tip_height = self.chain_info().await?.tip_height;
+        self.clear_block_cache_on_reset(tip_height).await;
         let cutoff = tip_height.saturating_sub(REORG_MARGIN);
-        let mut height = 1u64;
-        let mut fetched_any = false;
-        while height <= cutoff {
-            let page_end = (height + 99).min(cutoff);
-            let already_cached = {
+        let mut height = cutoff;
+        let mut fetched = 0u64;
+        while height >= 1 {
+            // Past what the cache already holds, under one read lock.
+            {
                 let cache = self.block_cache.read().await;
-                (height..=page_end).all(|h| cache.blocks.contains_key(&h))
-            };
-            if !already_cached {
-                fetched_any = true;
-                self.raw_transactions(height, page_end - height + 1).await?;
+                while height >= 1 && cache.blocks.contains_key(&height) {
+                    height -= 1;
+                }
+                if height == 0 || !cache.has_room_for(height) {
+                    break;
+                }
             }
-            height = page_end + 1;
+            let txs = self.fetch_block(height).await?;
+            if !self.block_cache.write().await.insert(height, txs) {
+                break;
+            }
+            fetched += 1;
+            height -= 1;
         }
-        if fetched_any {
-            tracing::info!(up_to = cutoff, "block page cache warmed");
+        if fetched > 0 {
+            let cache = self.block_cache.read().await;
+            tracing::info!(
+                fetched,
+                up_to = cutoff,
+                cached_blocks = cache.blocks.len(),
+                cached_bytes = cache.bytes,
+                "block page cache warmed"
+            );
         }
         Ok(())
+    }
+
+    /// A tip below a cached height means the chain was reset under us
+    /// (routine on regtest): drop the whole cache.
+    async fn clear_block_cache_on_reset(&self, tip_height: u64) {
+        if self.block_cache.read().await.max_height <= tip_height {
+            return;
+        }
+        let mut cache = self.block_cache.write().await;
+        if cache.max_height > tip_height {
+            tracing::info!("chain reset detected; clearing the block page cache");
+            cache.clear();
+        }
+    }
+
+    /// Every transaction of the block at `height`, raw hex, from the node.
+    async fn fetch_block(&self, height: u64) -> Result<std::sync::Arc<[String]>, ChainError> {
+        let summary = self.rpc.block_summary(height).await?;
+        let mut txs = Vec::with_capacity(summary.tx_ids.len());
+        for txid in &summary.tx_ids {
+            txs.push(self.rpc.raw_transaction(txid).await?);
+        }
+        Ok(txs.into())
     }
 
     /// Bring the registry index up to the chain tip now. No-op without an
@@ -767,7 +906,7 @@ impl OrchardZsaBackend {
                     .add_orchard_output::<FeeError>(
                         Some(keys.orchard_ovk()),
                         recipient,
-                        Zatoshis::from_u64(amount).expect("validated amount"),
+                        output_value(amount)?,
                         asset,
                         MemoBytes::empty(),
                     )
@@ -786,7 +925,7 @@ impl OrchardZsaBackend {
                 .add_orchard_output::<FeeError>(
                     Some(keys.orchard_ovk()),
                     change_address,
-                    Zatoshis::from_u64(change).expect("validated change"),
+                    output_value(change)?,
                     asset,
                     MemoBytes::empty(),
                 )
@@ -1050,25 +1189,25 @@ impl ChainBackend for OrchardZsaBackend {
     ) -> Result<RawBlocks, ChainError> {
         // Bounded pages: browser wallets iterate until the tip.
         let limit = limit.clamp(1, 100);
-        let tip_height = self.chain_info_inner().await?.tip_height;
-
-        // Chain reset under us (routine on regtest): drop the whole cache.
-        {
-            let cache = self.block_cache.read().await;
-            if cache.max_height > tip_height {
-                drop(cache);
-                let mut cache = self.block_cache.write().await;
-                if cache.max_height > tip_height {
-                    tracing::info!("chain reset detected; clearing the block page cache");
-                    *cache = BlockCache::default();
-                }
-            }
-        }
+        // The tip as read in the last two seconds (`chain_info`), not a
+        // block template per page: a wallet pages through the chain, and
+        // each page used to cost the node a `getblocktemplate`. A tip that
+        // old is never above the real one except across a reset or a
+        // shortening reorg, which the next read sees: until then a page may
+        // end a block or two early (wallets page on to the tip they are
+        // given), and the cutoff below sits lower, never higher, than the
+        // fresh one would, so no block within the reorg margin is cached.
+        let tip_height = self.chain_info().await?.tip_height;
+        self.clear_block_cache_on_reset(tip_height).await;
 
         let cache_cutoff = tip_height.saturating_sub(REORG_MARGIN);
         let mut blocks = Vec::new();
+        let mut page_bytes = 0usize;
         let mut height = start_height.max(1);
-        while height <= tip_height && (blocks.len() as u64) < limit {
+        while height <= tip_height
+            && (blocks.len() as u64) < limit
+            && (blocks.is_empty() || page_bytes < RAW_PAGE_BYTES)
+        {
             let cached = if height <= cache_cutoff {
                 self.block_cache.read().await.blocks.get(&height).cloned()
             } else {
@@ -1077,19 +1216,14 @@ impl ChainBackend for OrchardZsaBackend {
             let txs = match cached {
                 Some(txs) => txs,
                 None => {
-                    let summary = self.rpc.block_summary(height).await?;
-                    let mut txs = Vec::with_capacity(summary.tx_ids.len());
-                    for txid in &summary.tx_ids {
-                        txs.push(self.rpc.raw_transaction(txid).await?);
-                    }
+                    let txs = self.fetch_block(height).await?;
                     if height <= cache_cutoff {
-                        let mut cache = self.block_cache.write().await;
-                        cache.blocks.insert(height, txs.clone());
-                        cache.max_height = cache.max_height.max(height);
+                        self.block_cache.write().await.insert(height, txs.clone());
                     }
                     txs
                 }
             };
+            page_bytes += txs.iter().map(String::len).sum::<usize>();
             blocks.push(RawBlock { height, txs });
             height += 1;
         }
@@ -1301,7 +1435,13 @@ impl ChainBackend for OrchardZsaBackend {
     }
 
     async fn orchard_tree_state(&self) -> Result<Option<crate::OrchardTreeState>, ChainError> {
-        let tip = self.chain_info_inner().await?.tip_height;
+        // The tip as read in the last two seconds, not a block template per
+        // request (every new browser wallet asks): the tree is read at that
+        // height and reported with it, so a wallet born on it scans on from
+        // the very block after, whichever tip it is. A tip read before a
+        // reset can name a height the node no longer has: that request
+        // fails, and the next read, two seconds on, has the new tip.
+        let tip = self.chain_info().await?.tip_height;
         let state = self.rpc.tree_state(tip).await?;
         Ok(Some(crate::OrchardTreeState {
             height: state.height,
@@ -1466,6 +1606,20 @@ impl ChainBackend for OrchardZsaBackend {
     }
 }
 
+/// The value of one Orchard output, as the transaction builder takes it.
+///
+/// The vendored builder takes every output value as `Zatoshis`, capped at
+/// ZEC's MAX_MONEY (21e6 × 1e8), while a ZSA note can carry any u64. An
+/// amount (or change) above the cap used to panic the build; it is refused
+/// with the reason instead, before any proving.
+fn output_value(units: u64) -> Result<Zatoshis, ChainError> {
+    Zatoshis::from_u64(units).map_err(|_| ChainError::Rejected {
+        reason: "this build can spend at most 2,100,000,000,000,000 units of an asset per \
+                 output; amounts above that are a known limit of the transaction builder"
+            .to_owned(),
+    })
+}
+
 /// Decode a recipient string into an Orchard address.
 ///
 /// Accepts a unified address carrying an Orchard receiver (the standard
@@ -1491,4 +1645,73 @@ fn parse_orchard_address(input: &str) -> Result<Address, ChainError> {
 
     Option::<Address>::from(Address::from_raw_address_bytes(&orchard_receiver))
         .ok_or_else(|| invalid("invalid Orchard receiver bytes".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{BlockCache, block_cost, output_value};
+
+    /// A block of one transaction of `hex_len` hex characters.
+    fn block(hex_len: usize) -> Arc<[String]> {
+        Arc::from(vec!["0".repeat(hex_len)])
+    }
+
+    #[test]
+    fn the_block_cache_keeps_to_its_budget_and_drops_the_oldest_first() {
+        let cost = block_cost(&block(1_000));
+        let mut cache = BlockCache::new(3 * cost);
+        for height in 1..=3 {
+            assert!(cache.insert(height, block(1_000)));
+        }
+        assert_eq!(cache.bytes, 3 * cost);
+        // A newer block pushes out the oldest.
+        assert!(cache.insert(4, block(1_000)));
+        assert_eq!(cache.blocks.keys().copied().collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(cache.bytes, 3 * cost);
+        // An older one cannot push out newer ones: the warm-up stops there.
+        assert!(!cache.has_room_for(1));
+        assert!(!cache.insert(1, block(1_000)));
+        assert!(cache.has_room_for(5));
+        assert_eq!(cache.max_height, 4);
+        // Stored again, a block is counted once.
+        assert!(cache.insert(4, block(1_000)));
+        assert_eq!(cache.bytes, 3 * cost);
+        // A reset forgets everything but the budget.
+        cache.clear();
+        assert_eq!(
+            (cache.blocks.len(), cache.bytes, cache.max_height),
+            (0, 0, 0)
+        );
+        assert_eq!(cache.budget, 3 * cost);
+        // Filled from the tip down, as the warm-up does: an older block is
+        // fetched while one of the size held so far still fits.
+        assert!(cache.insert(3, block(1_000)));
+        assert!(cache.insert(2, block(1_000)));
+        assert!(cache.has_room_for(1));
+        assert!(cache.insert(1, block(1_000)));
+        assert!(!cache.has_room_for(0), "full: the warm-up stops here");
+    }
+
+    #[test]
+    fn a_block_larger_than_the_budget_is_never_kept() {
+        let mut cache = BlockCache::new(block_cost(&block(1_000)));
+        assert!(cache.insert(1, block(1_000)));
+        assert!(!cache.insert(2, block(5_000)));
+        assert_eq!(cache.blocks.keys().copied().collect::<Vec<_>>(), [1]);
+        // A budget of zero caches nothing at all.
+        let mut none = BlockCache::new(0);
+        assert!(!none.has_room_for(1));
+        assert!(!none.insert(1, block(0)));
+    }
+
+    #[test]
+    fn outputs_above_the_builders_cap_are_refused_not_panicked_on() {
+        use zcash_protocol::value::MAX_MONEY;
+        assert_eq!(u64::from(output_value(MAX_MONEY).unwrap()), MAX_MONEY);
+        let refused = output_value(MAX_MONEY + 1).unwrap_err().to_string();
+        assert!(refused.contains("2,100,000,000,000,000"), "{refused}");
+        assert!(output_value(u64::MAX).is_err());
+    }
 }

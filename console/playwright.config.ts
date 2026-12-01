@@ -29,7 +29,12 @@ export default defineConfig({
       port: 8080,
       reuseExistingServer: !process.env.CI,
       timeout: 300_000,
-      env: { CACHET_BACKEND: "zsa" },
+      // Every browser in the suite is one address (127.0.0.1), so the
+      // whole suite counts as one client relaying more in a few minutes
+      // than any one visitor would: the relay breaker gets a threshold
+      // the scripted visitors cannot reach. The breaker has its own tests
+      // (server/crates/api/tests/http.rs).
+      env: { CACHET_BACKEND: "zsa", CACHET_RELAY_BREAKER: "400" },
     },
     {
       command: "pnpm dev",

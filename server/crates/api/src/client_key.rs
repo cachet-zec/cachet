@@ -26,6 +26,24 @@ pub type ClientKey = [u8; 32];
 /// bothers nobody else.
 pub const UPLOADS_PER_MINUTE_PER_CLIENT: u32 = 60;
 
+/// Bundle bytes one client may upload per [`UPLOAD_BYTES_WINDOW`]. The
+/// count above bounds a minute, not what sits on disk: at sixty a minute,
+/// an address could leave 1,800 bundles waiting out the collector's grace,
+/// half a gigabyte at the largest image. Sixteen MiB is some sixty
+/// bundles at the largest image, more than a person proves mints for in
+/// half an hour; small bundles stay bounded by the count.
+pub const UPLOAD_BYTES_PER_CLIENT: u64 = 16 * 1024 * 1024;
+
+/// The window the byte budget covers: the bundle collector's grace, how
+/// long an upload nothing mints stays stored (`gc_pass` in main.rs).
+pub const UPLOAD_BYTES_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+/// Slices the byte window is counted in. It slides one slice (five
+/// minutes) at a time, and a client costs these few counters of memory
+/// however many uploads it sends: a log of every upload would grow with
+/// them, which is what a flood would aim at.
+const UPLOAD_BYTE_SLICES: usize = 6;
+
 /// Relays one client may have in flight. A "client" is an address, and
 /// an address can be a whole room behind one NAT (a workshop, a campus,
 /// a mobile carrier): eight lets such a room queue on the relay lock as
@@ -55,11 +73,43 @@ pub struct ClientLimits {
     /// Read `X-Forwarded-For` / `X-Real-IP` only when a reverse proxy is
     /// declared (CACHET_TRUST_PROXY); otherwise those are attacker-set.
     pub trust_proxy: bool,
+    /// Where slice numbers of the byte window count from.
+    started: Instant,
     uploads: Mutex<HashMap<ClientKey, (Instant, u32)>>,
+    upload_bytes: Mutex<HashMap<ClientKey, ByteSlices>>,
     relays: Mutex<HashMap<ClientKey, u32>>,
     relay_minutes: Mutex<HashMap<ClientKey, (Instant, u32)>>,
     relay_shares: Mutex<HashMap<ClientKey, ShareUse>>,
     offer_hours: Mutex<HashMap<ClientKey, (Instant, u32)>>,
+}
+
+/// Bytes one client uploaded in each recent slice of the byte window, as
+/// (slice number, bytes); a slot is reused when its slice comes round again.
+#[derive(Default)]
+struct ByteSlices([(u64, u64); UPLOAD_BYTE_SLICES]);
+
+impl ByteSlices {
+    /// A slice still counts while it is one of the window's last
+    /// `UPLOAD_BYTE_SLICES`, the current one included.
+    fn live(slice: u64, now: u64) -> bool {
+        slice + UPLOAD_BYTE_SLICES as u64 > now
+    }
+
+    fn used(&self, now: u64) -> u64 {
+        self.0
+            .iter()
+            .filter(|(slice, _)| Self::live(*slice, now))
+            .map(|(_, bytes)| *bytes)
+            .sum()
+    }
+
+    fn add(&mut self, now: u64, bytes: u64) {
+        let slot = &mut self.0[(now % UPLOAD_BYTE_SLICES as u64) as usize];
+        if slot.0 != now {
+            *slot = (now, 0);
+        }
+        slot.1 = slot.1.saturating_add(bytes);
+    }
 }
 
 /// What one client uses of its share of the breaker's window.
@@ -76,7 +126,9 @@ impl ClientLimits {
         Self {
             salt: rand::random(),
             trust_proxy,
+            started: Instant::now(),
             uploads: Mutex::new(HashMap::new()),
+            upload_bytes: Mutex::new(HashMap::new()),
             relays: Mutex::new(HashMap::new()),
             relay_minutes: Mutex::new(HashMap::new()),
             relay_shares: Mutex::new(HashMap::new()),
@@ -109,6 +161,37 @@ impl ClientLimits {
     /// budget is spent.
     pub fn take_upload(&self, key: ClientKey) -> bool {
         take_in_minute(&self.uploads, key, UPLOADS_PER_MINUTE_PER_CLIENT)
+    }
+
+    /// Count `bytes` of bundle against the client's budget for the last
+    /// half hour ([`UPLOAD_BYTES_PER_CLIENT`]). `false`, with nothing
+    /// counted, when they would take it past the budget.
+    pub fn take_upload_bytes(&self, key: ClientKey, bytes: u64) -> bool {
+        self.take_upload_bytes_in(key, bytes, UPLOAD_BYTES_PER_CLIENT, UPLOAD_BYTES_WINDOW)
+    }
+
+    fn take_upload_bytes_in(
+        &self,
+        key: ClientKey,
+        bytes: u64,
+        budget: u64,
+        window: Duration,
+    ) -> bool {
+        let slice_nanos = (window / UPLOAD_BYTE_SLICES as u32).as_nanos().max(1);
+        let now = (self.started.elapsed().as_nanos() / slice_nanos) as u64;
+        let mut windows = self
+            .upload_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if windows.len() > PRUNE_ABOVE {
+            windows.retain(|_, slices| slices.used(now) > 0);
+        }
+        let used = windows.get(&key).map_or(0, |slices| slices.used(now));
+        if used.saturating_add(bytes) > budget {
+            return false;
+        }
+        windows.entry(key).or_default().add(now, bytes);
+        true
     }
 
     /// Reserve one relay in the client's current minute. `false` when the
@@ -343,6 +426,42 @@ mod tests {
         }
         assert!(!limits.take_upload(alice), "alice spent her minute");
         assert!(limits.take_upload(bob), "bob is unaffected");
+    }
+
+    #[test]
+    fn the_upload_byte_budget_is_per_client() {
+        let limits = ClientLimits::new(false);
+        let alice = limits.key_for(Some("203.0.113.9".parse().unwrap()));
+        let bob = limits.key_for(Some("203.0.113.10".parse().unwrap()));
+        let window = Duration::from_secs(3600);
+        let take = |key, bytes| limits.take_upload_bytes_in(key, bytes, 100, window);
+        assert!(take(alice, 60));
+        assert!(take(alice, 40), "up to the budget exactly");
+        assert!(!take(alice, 1), "alice spent her budget");
+        assert!(take(bob, 100), "bob is unaffected");
+        // A refusal counts for nothing: what fits still fits.
+        let carol = limits.key_for(Some("203.0.113.11".parse().unwrap()));
+        assert!(!take(carol, 101), "one bundle over the budget");
+        assert!(take(carol, 100));
+        // The real budget holds the largest bundle many times over.
+        assert!(
+            UPLOAD_BYTES_PER_CLIENT > 50 * cachet_domain::metadata::MAX_IMAGE_DATA_URI_BYTES as u64
+        );
+    }
+
+    #[test]
+    fn the_upload_byte_budget_comes_back_as_the_window_slides() {
+        let limits = ClientLimits::new(false);
+        let key = limits.key_for(Some("203.0.113.12".parse().unwrap()));
+        let window = Duration::from_millis(30);
+        assert!(limits.take_upload_bytes_in(key, 100, 100, window));
+        assert!(!limits.take_upload_bytes_in(key, 1, 100, window));
+        // Past a whole window, every slice it counted has aged out.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            limits.take_upload_bytes_in(key, 100, 100, window),
+            "the uploads aged out of the window"
+        );
     }
 
     #[test]

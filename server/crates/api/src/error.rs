@@ -41,9 +41,21 @@ pub enum ApiError {
     #[error("this feature is not enabled on this instance: {reason}")]
     NotConfigured { reason: &'static str },
     #[error(
-        "the registry's pending-upload pool is at capacity; retry in a few minutes          (bundles that are never minted get swept)"
+        "the registry's pending-upload pool is at capacity; retry in a few minutes \
+         (bundles that are never minted get swept)"
     )]
     UploadPoolFull,
+    #[error(
+        "this client has uploaded as many bytes as one address may in half an hour; wait before \
+         uploading more (bundles that are never minted are swept after that long)"
+    )]
+    UploadBytesSpent,
+    #[error("the request body is larger than this endpoint accepts ({limit_bytes} bytes at most)")]
+    PayloadTooLarge { limit_bytes: usize },
+    #[error(
+        "this instance is verifying as many swap proofs as it can at once; retry in a few seconds"
+    )]
+    ProofChecksBusy,
     #[error(
         "this client already has the maximum number of relays in flight; wait for them to \
          settle before sending another"
@@ -91,6 +103,9 @@ impl ApiError {
             Self::HiddenByOperator => StatusCode::GONE,
             Self::NotConfigured { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::UploadPoolFull => StatusCode::TOO_MANY_REQUESTS,
+            Self::UploadBytesSpent => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::ProofChecksBusy => StatusCode::SERVICE_UNAVAILABLE,
             Self::SwapBoardFull => StatusCode::TOO_MANY_REQUESTS,
             Self::SwapUnavailable => StatusCode::CONFLICT,
             Self::SwapOfferBudgetSpent => StatusCode::TOO_MANY_REQUESTS,
@@ -120,6 +135,9 @@ impl ApiError {
             Self::HiddenByOperator => "hidden-by-operator",
             Self::NotConfigured { .. } => "not-configured",
             Self::UploadPoolFull => "upload-pool-full",
+            Self::UploadBytesSpent => "upload-budget-spent",
+            Self::PayloadTooLarge { .. } => "payload-too-large",
+            Self::ProofChecksBusy => "busy",
             Self::SwapBoardFull => "swap-board-full",
             Self::SwapUnavailable => "swap-unavailable",
             Self::SwapOfferBudgetSpent => "swap-offer-budget-spent",
@@ -155,6 +173,12 @@ impl IntoResponse for ApiError {
             // caller, and a paused instance must not fill its logs with errors.
             Self::MintsPaused => {
                 tracing::info!("write path refused: minting is paused");
+                self.to_string()
+            }
+            // Load, not a failure: the caller needs to know to retry, and
+            // a busy instance must not log an error per refused take.
+            Self::ProofChecksBusy => {
+                tracing::debug!("swap take refused: proof checks are at capacity");
                 self.to_string()
             }
             _ if status.is_server_error() => {

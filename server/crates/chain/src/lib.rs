@@ -1,15 +1,16 @@
 //! Chain access layer for Cachet.
 //!
-//! This crate owns every interaction with the Zcash chain (regtest, the
-//! public ZSA testnet, and eventually mainnet). It is the only crate in the
-//! workspace allowed to depend on the QED-it protocol forks; `cachet-domain`
-//! and `cachet-api` must compile and pass their tests without a node and
-//! without those alpha dependencies (ADR-001).
+//! This crate owns every interaction with the Zcash chain (regtest and the
+//! public ZSA testnet; a mainnet ZSA would first have to be carried over to
+//! the Ironwood pool, see SECURITY.md). With the other protocol crates
+//! (`notes`, `swap` and the two wasm engines) it is where the QED-it
+//! protocol forks may be imported; `cachet-domain` and `cachet-index` never
+//! see them, and `cachet-api` reaches them only through this crate and
+//! `cachet-swap` (ADR-001, README "protocol boundary").
 //!
 //! The [`ChainBackend`] trait is the boundary: `cachet-api` consumes it, and
 //! implementations live here. [`memory::InMemoryChain`] is a deterministic
-//! test double; the OrchardZSA implementation backed by the QEDIT stack
-//! arrives with milestone C.
+//! test double; [`zsa`] is the OrchardZSA implementation on the QEDIT stack.
 
 pub mod memory;
 pub mod zsa;
@@ -247,7 +248,9 @@ pub trait ChainBackend: Send + Sync {
     /// transaction of every block, coinbase included). Public chain data,
     /// identical for every caller: browser wallets fetch this to scan for
     /// their own notes locally — the server never learns which notes are
-    /// theirs (PRIVACY.md).
+    /// theirs (PRIVACY.md). A page holds at most `limit` blocks, and may
+    /// hold fewer (a backend bounds it in bytes too), but never none short
+    /// of the tip: callers go on from the last height returned.
     async fn raw_transactions(
         &self,
         start_height: u64,
@@ -273,11 +276,13 @@ pub struct RawBlocks {
     pub blocks: Vec<RawBlock>,
 }
 
-/// One block's transactions, consensus order, hex-encoded.
+/// One block's transactions, consensus order, hex-encoded. Shared, not
+/// copied, with a backend's block cache: a page of cached blocks costs no
+/// second copy of their bytes.
 #[derive(Debug, Clone)]
 pub struct RawBlock {
     pub height: u64,
-    pub txs: Vec<String>,
+    pub txs: std::sync::Arc<[String]>,
 }
 
 #[cfg(test)]

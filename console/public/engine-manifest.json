@@ -1,20 +1,20 @@
 {
   "about": "SHA-256 of every file a browser mint executes besides the application bundle. Verify a live site against it with scripts/verify-site.py.",
-  "version": "2b5727d09a0b",
+  "version": "95dc0bf7f6c0",
   "files": {
     "mint-engine-mt/cachet_mint_engine.d.ts": "3112f33b0c0a587350ca9a1970439c307679b9ccb73df2701f96e6bcc16ad8d5",
     "mint-engine-mt/cachet_mint_engine.js": "2bd715dd03edb482a076960d2ceb252ce4c21fc7c3e62a31a665c71ecd33fbab",
-    "mint-engine-mt/cachet_mint_engine_bg.wasm": "461bd44a534cc11594ddfd23a87c3f478253012c46659304546fec538845e431",
+    "mint-engine-mt/cachet_mint_engine_bg.wasm": "6eda500c7368148e53fd80ab85ca8a38d173a00ba15ac5f8eef4bd66f402d97f",
     "mint-engine-mt/cachet_mint_engine_bg.wasm.d.ts": "838830cb9b30df6eaf9ba22a4b0833422f6352fbfea710635c8bafe803249a9a",
     "mint-engine-mt/snippets/wasm-bindgen-rayon-38edf6e439f6d70d/src/workerHelpers.no-bundler.js": "568d5e98c772b6849ae7244ea92599b534f21c8e679499fe943cf3635f9c0c21",
     "mint-engine/cachet_mint_engine.d.ts": "75c20297a74b65abfc31917b73a8dd05f6dcae6699181030a8f491cf8e2964eb",
     "mint-engine/cachet_mint_engine.js": "fe7ae723e8f7618a732879b172f473e798e9d9ec705db8f06d136f8149a64b5b",
-    "mint-engine/cachet_mint_engine_bg.wasm": "5a059059f4458d698d210a25fda0f29608e301afe22cffbc0a2882d86ba2e0e4",
+    "mint-engine/cachet_mint_engine_bg.wasm": "a6dde5829c5984b15cc2d12720c59d16733fa2802e76836bac667c24ff468148",
     "mint-engine/cachet_mint_engine_bg.wasm.d.ts": "c49842cd35f8e9cc1662d708605de40b71738edcefae59a7c297f380856b7bb6",
-    "mint-worker.js": "d7006f0088873aaee29e0fa54447a4543e9028b370e7dfeb7e71fe5931adc531",
-    "verify-engine/cachet_verify_engine.d.ts": "6a1324b2826425464fa9f3f3568c8db45a6bcf05771bf4b9f571d62ad46f741e",
-    "verify-engine/cachet_verify_engine.js": "bff2527cfbefa43e5c2918b62c2fe50fd5b87b8989ddf718e3c640b3c21df525",
-    "verify-engine/cachet_verify_engine_bg.wasm": "e426277efc074589e8364e01d23a7dd00e5df42397a3369186d4353e620911ef",
-    "verify-engine/cachet_verify_engine_bg.wasm.d.ts": "e2e3be410987096c682d8cd504ea6f50ef23b045aae5b3822d988014df970042"
+    "mint-worker.js": "3a6dfee3fed60cc97c5d9144102ebe79f63c8fd719283d0c9bda4d149c773c7a",
+    "verify-engine/cachet_verify_engine.d.ts": "92a233916f84cc8baf7e1f4bbbda2c63096934baf096b46f23ed8b448b8a294f",
+    "verify-engine/cachet_verify_engine.js": "f200b592f34fdc99e55c26a7392581c06cdd49ba40ba199921bf6114a53d33a9",
+    "verify-engine/cachet_verify_engine_bg.wasm": "5a86f30a9d8bba3c9027b0ded311fe0927b5c76336a4d092425f4d22e7d671f8",
+    "verify-engine/cachet_verify_engine_bg.wasm.d.ts": "87c71e9d4f234ae09f40b88e6d2fb23969a9df808fb39f60bde86148380348f9"
   }
 }
