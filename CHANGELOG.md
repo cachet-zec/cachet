@@ -6,6 +6,8 @@ All notable changes to Cachet are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Added
 
 - The working paper, v1.7, and its source. It is generated from

@@ -1,6 +1,6 @@
 ---
 version: 1.7
-describes: the live instance
+describes: Cachet 0.7.0
 date: 1 December 2026
 live_at: cachetzec.com
 chain: Public ZSA testnet
