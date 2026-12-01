@@ -963,13 +963,13 @@ async fn relays_the_node_refuses_never_trip_the_breaker() {
     assert_eq!(status, StatusCode::ACCEPTED, "a real relay still lands");
 }
 
-/// One client lands its share of the window (an eighth of the threshold)
+/// One client lands its share of the window (a quarter of the threshold)
 /// and no more: alone it never reaches the threshold, and past its share
 /// it is the only one refused.
 #[tokio::test]
 async fn one_client_alone_never_trips_the_breaker() {
     // A share of three.
-    let app = breaker_app(24);
+    let app = breaker_app(12);
     for _ in 0..3 {
         let (status, _) = send(&app, relay_from(1, LANDING_TX_HEX)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "within its share");

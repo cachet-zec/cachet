@@ -224,9 +224,10 @@ All notable changes to Cachet are documented here. The format follows
   collector's first pass after a restart and between passes. An upload
   whose envelope cannot be composed (a name too long once escaped) is
   refused before anything is stored, instead of leaving an orphan.
-- One address lands at most an eighth of the breaker's threshold in five
-  minutes (5 of the default 40, was half): three addresses together
-  paused the instance, it now takes nine. A relay still counts when its
+- One address lands at most a quarter of the breaker's threshold in five
+  minutes (10 of the default 40, was half): three addresses together
+  paused the instance, it now takes five; a smaller share would refuse a
+  single visitor trying the console. A relay still counts when its
   client hangs up: from its turn on it runs on a task of its own, so a
   mined relay is always counted by the breaker and kept in the client's
   share.
