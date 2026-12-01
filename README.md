@@ -19,8 +19,8 @@ balances and transfers stay shielded, as Zcash intends.
 (public ZSA testnet, read-only + browser minting)
 
 **Working paper:** [cachetzec.com/cachet-whitepaper.pdf](https://cachetzec.com/cachet-whitepaper.pdf)
-(measured claims only, PDF in [docs/whitepaper](docs/whitepaper), with
-the [errata for v1.6](docs/whitepaper/README.md#errata-for-v16))
+(v1.7, measured claims only; PDF and its source in
+[docs/whitepaper](docs/whitepaper))
 
 > **Honest scope.** ZSA (ZIPs 226/227) is not on Zcash mainnet and is not
 > part of NU7. Mainnet has had a v6 transaction format since NU6.3
@@ -182,7 +182,7 @@ scripts/restore.py       Rebuild an instance's content from a mirror, over its p
 scripts/verify-site.py   Check that a live site serves the engine bytes this repo commits
 server/vendor            Patched orchard and zcash_primitives, each change listed in its README
 infra/                   docker-compose (regtest + Postgres), wasm engine build, prod deploy
-docs/whitepaper          The working paper (generated PDF, measured claims only)
+docs/whitepaper          The working paper: its source, its generator, the PDF
 ```
 
 Two rules carry the design (see [docs/adr/001](docs/adr/001-architecture.md)):

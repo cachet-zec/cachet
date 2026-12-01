@@ -8,6 +8,18 @@ All notable changes to Cachet are documented here. The format follows
 
 ### Added
 
+- The working paper, v1.7, and its source. It is generated from
+  `docs/whitepaper/paper.md` by `docs/whitepaper/build.py` (ReportLab),
+  which writes the versioned PDF and the copy the console serves, byte
+  for byte the same; v1.6 had no source in the repository. v1.7 corrects
+  what v1.6 said about mainnet (mainnet's v6 is ZIP 229's and carries no
+  ZSA; NU7 shipped without ZSA), about the roadmap (a mainnet Cachet
+  waits on ZSA being carried over to the Ironwood pool, it does not
+  retarget by configuration), about ZIP 227's display rule and about
+  ZIP 227's names (Asset UUID), and describes the deployment of
+  1 December 2026 with that day's registry figures. The v1.6 errata are
+  gone with it.
+
 - The issuer beside every name: the key's first and last four hex digits
   and a small glyph drawn from the rest, in the registry list and
   gallery, the lookup, the swap pickers, board and summaries, the wallet,
@@ -69,8 +81,7 @@ All notable changes to Cachet are documented here. The format follows
   has it (the protocol crates import the forks, not `chain` alone), and
   stops promising that mirroring needs no trust: `mirror.py` checks the
   snapshot under a pinned key and re-hashes the bundles, the asset pages
-  check the descriptions. The working paper's README carries an errata
-  for v1.6 (mainnet v6, the retargeting roadmap, ZIP 227's display rule).
+  check the descriptions.
 - docs/SETUP.md no longer patches Zebra: the protocol-version crash is
   fixed upstream (QED-it/zebra#183) and CI stopped patching in 0.6.0. The
   vendored librustzcash README names the rev it holds (`c5c232db`), and
