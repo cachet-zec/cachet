@@ -19,7 +19,10 @@ and `TURBO_TELEMETRY_DISABLED=1` are set in CI and documented in SETUP.
 ## P2 — No client addresses in logs
 
 The server never logs client IPs or request bodies. Log lines carry route,
-status, latency, and error kinds only.
+status, latency, and error kinds only. Neither does the proxy in front of
+it: the shipped Caddyfile configures no access log, and deletes the
+client's address, port and headers from the error lines Caddy writes for
+a failed request.
 
 _Verify:_ peer addresses are used in exactly two places in
 `server/crates/api`, both in memory only, never logged, never persisted:

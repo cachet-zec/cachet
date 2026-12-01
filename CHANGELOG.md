@@ -190,6 +190,12 @@ All notable changes to Cachet are documented here. The format follows
 
 ### Security
 
+- The proxy keeps no visitor addresses either. Caddy writes no access log,
+  but its default logger still wrote an error line for each failed request
+  (a 502 while a container restarts, say) carrying the client's address,
+  port and headers, kept in the container's log. The shipped Caddyfile now
+  deletes those fields before the line is written; status, error and path
+  stay. PRIVACY.md P2 covers the proxy.
 - An asset page shows a name, an image or sealed text only once it
   derived the asset id from the issuer key and the description. A
   registry serving no issuer key, or one the engine refuses, gets "cannot
