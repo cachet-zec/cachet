@@ -6,6 +6,17 @@ All notable changes to Cachet are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The relay no longer reports a landed mint as rejected. Zebra commits a
+  submitted block, then answers an RPC error when it cannot queue the
+  block for announcement to its peers ("failed to send mined block to
+  gossip task: no available capacity"). The public ZSA testnet answered
+  this on 5 December 2026 for a browser mint that was in the chain, and
+  the page said the relay had not taken it. The relay now treats that
+  error as an answer about the announcement, not the block, and confirms
+  the transaction as for any other block: the chain must move and hold it.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
