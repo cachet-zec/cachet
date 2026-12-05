@@ -748,7 +748,14 @@ impl OrchardZsaBackend {
         let block_height = template.height;
         let block_hex = block::assemble_block_hex(template, vec![transaction])?;
 
-        let verdict = self.rpc.submit_block(block_hex).await?;
+        let verdict = match self.rpc.submit_block(block_hex).await {
+            Ok(verdict) => verdict,
+            Err(ChainError::Rejected { reason }) if committed_before_error(&reason) => {
+                tracing::warn!(%reason, "the node committed the block but did not announce it");
+                None
+            }
+            Err(error) => return Err(error),
+        };
         // Whatever the verdict, the next read asks the node again.
         self.mark_index_stale();
         if let Some(text) = &verdict {
@@ -1606,6 +1613,18 @@ impl ChainBackend for OrchardZsaBackend {
     }
 }
 
+/// Whether a `submitblock` error came after the node committed the block.
+///
+/// Zebra commits a submitted block, then queues it for its gossip task to
+/// announce to peers, and answers an RPC error if that queue is full
+/// (zebra-rpc `submit_block`: "failed to send mined block to gossip task").
+/// Seen on the public ZSA testnet: the block was in the chain, but the relay
+/// reported the mint as rejected. `mine` still checks that the chain moved
+/// and that it holds the transaction.
+fn committed_before_error(reason: &str) -> bool {
+    reason.contains("failed to send mined block to gossip task")
+}
+
 /// The value of one Orchard output, as the transaction builder takes it.
 ///
 /// The vendored builder takes every output value as `Zatoshis`, capped at
@@ -1651,7 +1670,7 @@ fn parse_orchard_address(input: &str) -> Result<Address, ChainError> {
 mod tests {
     use std::sync::Arc;
 
-    use super::{BlockCache, block_cost, output_value};
+    use super::{BlockCache, block_cost, committed_before_error, output_value};
 
     /// A block of one transaction of `hex_len` hex characters.
     fn block(hex_len: usize) -> Arc<[String]> {
@@ -1713,5 +1732,15 @@ mod tests {
         let refused = output_value(MAX_MONEY + 1).unwrap_err().to_string();
         assert!(refused.contains("2,100,000,000,000,000"), "{refused}");
         assert!(output_value(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_block_committed_before_its_gossip_failed_is_not_a_rejection() {
+        // The reason `rpc::call` built from the answer the public ZSA testnet
+        // gave on 5 December 2026, for a block that was in the chain.
+        let committed = r#"node rejected submitblock: {"code":0,"message":"failed to send mined block to gossip task: no available capacity"}"#;
+        assert!(committed_before_error(committed));
+        let invalid = r#"node rejected submitblock: {"code":-1,"message":"invalid block"}"#;
+        assert!(!committed_before_error(invalid));
     }
 }
