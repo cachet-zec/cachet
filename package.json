@@ -14,7 +14,7 @@
     "openapi:generate": "pnpm --filter @cachet/api-client generate"
   },
   "devDependencies": {
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "turbo": "^2.11.13"
   },
   "pnpm": {
