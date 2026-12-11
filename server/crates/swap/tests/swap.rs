@@ -7,12 +7,11 @@ use std::ops::Deref;
 
 use cachet_swap::testing::{address, key, note, setup};
 use cachet_swap::{Countersignature, Offer, SwapError, Take, countersign, finish, take, take_txid};
-use orchard::circuit::VerifyingKey;
-use orchard::flavor::OrchardZSA;
+use orchard::bundle::BundleVersion;
+use orchard::circuit::{OrchardCircuitVersion, VerifyingKey};
 use orchard::keys::{FullViewingKey, Scope};
 use orchard::note::AssetBase;
 use rand::rngs::OsRng;
-use zcash_primitives::transaction::OrchardBundle;
 use zcash_protocol::consensus::BlockHeight;
 
 /// The chain's tip as the maker sees it in these tests: the takers build
@@ -57,7 +56,12 @@ fn a_swap_completes_and_verifies_like_a_node_would_check_it() {
 
     // Checked as a node would: one sighash for everything.
     let data = tx.deref();
-    let Some(OrchardBundle::OrchardZSA(bundle)) = data.orchard_bundle() else {
+    // vZSA: the ZSA bundle sits in the Ironwood slot, the Orchard one is empty.
+    assert!(data.orchard_bundle().is_none());
+    let Some(bundle) = data
+        .ironwood_bundle()
+        .filter(|bundle| bundle.bundle_version() == BundleVersion::zsa())
+    else {
         panic!("a swap is an OrchardZSA bundle");
     };
     // ZIP 244: with no transparent input, the shielded signature digest IS
@@ -65,7 +69,7 @@ fn a_swap_completes_and_verifies_like_a_node_would_check_it() {
     // independently of the code that produced them.
     let sighash: [u8; 32] = *tx.txid().as_ref();
     bundle
-        .verify_proof(&VerifyingKey::build::<OrchardZSA>())
+        .verify_proof(&VerifyingKey::build(OrchardCircuitVersion::ZSA))
         .expect("the proof verifies");
     for action in bundle.actions() {
         action
@@ -100,7 +104,7 @@ fn a_swap_completes_and_verifies_like_a_node_would_check_it() {
     tx.write(&mut bytes).unwrap();
     let again = zcash_primitives::transaction::Transaction::read(
         bytes.as_slice(),
-        zcash_protocol::consensus::BranchId::Nu7,
+        zcash_protocol::consensus::BranchId::NuZsa,
     )
     .unwrap();
     assert_eq!(again.txid(), tx.txid());
@@ -145,7 +149,7 @@ fn with_expiry(take: &Take, expiry_height: u32) -> Take {
     tx[16..20].copy_from_slice(&expiry_height.to_le_bytes());
     let read = zcash_primitives::transaction::Transaction::read(
         tx.as_slice(),
-        zcash_protocol::consensus::BranchId::Nu7,
+        zcash_protocol::consensus::BranchId::NuZsa,
     )
     .unwrap();
     assert_eq!(u32::from(read.expiry_height()), expiry_height);
@@ -216,10 +220,10 @@ fn with_rk_copied(take: &Take, from: usize, to: usize) -> Take {
     let mut tx = hex::decode(&take.tx).unwrap();
     let read = zcash_primitives::transaction::Transaction::read(
         tx.as_slice(),
-        zcash_protocol::consensus::BranchId::Nu7,
+        zcash_protocol::consensus::BranchId::NuZsa,
     )
     .unwrap();
-    let Some(OrchardBundle::OrchardZSA(bundle)) = read.deref().orchard_bundle() else {
+    let Some(bundle) = read.deref().ironwood_bundle() else {
         panic!("a swap is an OrchardZSA bundle");
     };
     let source = <[u8; 32]>::from(bundle.actions()[from].rk());

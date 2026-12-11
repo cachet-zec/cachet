@@ -1,30 +1,38 @@
 //! Issuance-related commitment functions (ZSA feature)
 
-use alloc::vec::Vec;
 use blake2b_simd::Hash as Blake2bHash;
 
-use crate::{
-    bundle::commitments::{get_compact_size, hasher},
-    issuance::{sighash_kind::IssueSighashKind, IssueAuth, IssueBundle, Signed},
+use crate::bundle::commitments::hasher;
+
+#[cfg(feature = "zsa-issuance")]
+use {
+    crate::{
+        bundle::commitments::get_compact_size,
+        issuance::{sighash_kind::IssueSighashKind, IssueAuth, IssueBundle, Signed},
+    },
+    alloc::vec::Vec,
 };
 
 const ZCASH_ORCHARD_ZSA_ISSUE_PERSONALIZATION: &[u8; 16] = b"ZTxIdSAIssueHash";
+#[cfg(feature = "zsa-issuance")]
 const ZCASH_ORCHARD_ZSA_ISSUE_ACTION_PERSONALIZATION: &[u8; 16] = b"ZTxIdIssuActHash";
+#[cfg(feature = "zsa-issuance")]
 const ZCASH_ORCHARD_ZSA_ISSUE_NOTE_PERSONALIZATION: &[u8; 16] = b"ZTxIdIAcNoteHash";
-const ZCASH_ORCHARD_ZSA_ISSUE_SIG_PERSONALIZATION: &[u8; 16] = b"ZTxAuthZSAOrHash";
+const ZCASH_ORCHARD_ZSA_ISSUE_SIG_PERSONALIZATION: &[u8; 16] = b"ZTxAuthIssH__zsa";
 
-/// Construct the `issuance_digest` commitment for an absent issue bundle as defined in
-/// [ZIP-246: Digests for the Version 6 Transaction Format][zip246]
+/// Construct the `issuance_digest` commitment for an absent issue bundle as defined in the
+/// [ZSA Transaction Format ZIP][zip-draft]
 ///
-/// [zip246]: https://zips.z.cash/zip-0246
+/// [zip-draft]: https://zips.z.cash/draft-qedit-zsa-transaction-format-and-digests
 pub fn hash_issue_bundle_txid_empty() -> Blake2bHash {
     hasher(ZCASH_ORCHARD_ZSA_ISSUE_PERSONALIZATION).finalize()
 }
 
-/// Construct the `issuance_digest` commitment for the issue bundle as defined in
-/// [ZIP-246: Digests for the Version 6 Transaction Format][zip246]
+/// Construct the `issuance_digest` commitment for the issue bundle as defined in the
+/// [ZSA Transaction Format ZIP][zip-draft]
 ///
-/// [zip246]: https://zips.z.cash/zip-0246
+/// [zip-draft]: https://zips.z.cash/draft-qedit-zsa-transaction-format-and-digests
+#[cfg(feature = "zsa-issuance")]
 pub(crate) fn hash_issue_bundle_txid_data<A: IssueAuth>(bundle: &IssueBundle<A>) -> Blake2bHash {
     let mut h = hasher(ZCASH_ORCHARD_ZSA_ISSUE_PERSONALIZATION);
 
@@ -50,40 +58,51 @@ pub(crate) fn hash_issue_bundle_txid_data<A: IssueAuth>(bundle: &IssueBundle<A>)
     h.finalize()
 }
 
-/// Construct the `issuance_auth_digest` commitment for an absent issue bundle as defined in
-/// [ZIP-246: Digests for the Version 6 Transaction Format][zip246]
+/// Construct the `issuance_auth_digest` commitment for an absent issue bundle as defined in the
+/// [ZSA Transaction Format ZIP][zip-draft]
 ///
-/// [zip246]: https://zips.z.cash/zip-0246
+/// [zip-draft]: https://zips.z.cash/draft-qedit-zsa-transaction-format-and-digests
 pub fn hash_issue_bundle_auth_empty() -> Blake2bHash {
     hasher(ZCASH_ORCHARD_ZSA_ISSUE_SIG_PERSONALIZATION).finalize()
 }
 
 /// Construct the `issuance_auth_digest` commitment to the authorizing data of an
-/// authorized issue bundle as defined in
-/// [ZIP-246: Digests for the Version 6 Transaction Format][zip246]
+/// authorized issue bundle as defined in the
+/// [ZSA Transaction Format ZIP][zip-draft]
 ///
 /// The `sighash_info_for_kind` closure returns the `SighashInfo` encoding
 /// for a given [`IssueSighashKind`].
 ///
-/// [zip246]: https://zips.z.cash/zip-0246
+/// # Panics
+///
+/// Panics if the authorization signature in the issue bundle uses a sighash kind different from
+/// `IssueSighashKind::AllEffecting`, which is currently the only defined kind.
+///
+/// [zip-draft]: https://zips.z.cash/draft-qedit-zsa-transaction-format-and-digests
+#[cfg(feature = "zsa-issuance")]
 pub(crate) fn hash_issue_bundle_auth_data(
     bundle: &IssueBundle<Signed>,
     sighash_info_for_kind: impl Fn(&IssueSighashKind) -> Vec<u8>,
 ) -> Blake2bHash {
     let mut h = hasher(ZCASH_ORCHARD_ZSA_ISSUE_SIG_PERSONALIZATION);
+    assert_eq!(
+        *bundle.authorization().signature().sighash_kind(),
+        IssueSighashKind::AllEffecting
+    );
     let sighash_info = sighash_info_for_kind(bundle.authorization().signature().sighash_kind());
     h.update(&get_compact_size(sighash_info.len()));
     h.update(sighash_info.as_slice());
 
     let sig_enc = bundle.authorization().signature().sig().encode();
     assert_eq!(sig_enc.len(), 65);
-    assert_eq!(sig_enc[0], 0x00); // ZIP-230: algorithm byte must be 0x00
+    assert_eq!(sig_enc[0], 0x00); // ZIP 227: the signature scheme byte must be 0x00 (BIP 340)
     h.update(&get_compact_size(sig_enc.len()));
     h.update(&sig_enc);
     h.finalize()
 }
 
 #[cfg(test)]
+#[cfg(feature = "zsa-issuance")]
 mod tests {
     use super::*;
     use crate::{
@@ -123,7 +142,8 @@ mod tests {
             }),
             true,
             &mut rng,
-        );
+        )
+        .unwrap();
 
         let another_asset = bundle
             .add_recipient(
@@ -182,7 +202,7 @@ mod tests {
             hash_issue_bundle_auth_data(&signed_bundle, test_sighash_info_for_kind);
         assert_eq!(
             issuance_auth_digest.to_hex().as_str(),
-            "6df77af7b5323d99376336b770e4c5b06ffc195de81ac7692d1b08b6eb19534d"
+            "f8f9a41ae6360aff12e0e1e130b99579b201fa997e71f77c6aa156f5c6e25ac1"
         );
     }
 }

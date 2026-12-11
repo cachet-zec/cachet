@@ -72,14 +72,14 @@ NIGHTLY="${CACHET_NIGHTLY:-nightly-2026-11-30}"
 rustup toolchain install "$NIGHTLY" --profile minimal >/dev/null 2>&1
 rustup component add rust-src --toolchain "$NIGHTLY" >/dev/null 2>&1
 rustup target add wasm32-unknown-unknown --toolchain "$NIGHTLY" >/dev/null 2>&1
-# RUSTFLAGS overrides .cargo/config.toml, so the nu7 cfg must ride along.
+# RUSTFLAGS overrides .cargo/config.toml, so the nu7 and nuzsa cfgs must ride along.
 # The shared/imported memory link args are explicit: without them the
 # linker emits a private memory and wasm-bindgen-rayon dies with
 # 'DataCloneError: #<Memory> could not be cloned' when spawning workers;
 # the TLS exports fail later, in wasm-bindgen ('failed to find
 # __wasm_init_tls').
 export CARGO_TARGET_DIR="$REPO/server/target-wasm-mt"
-RUSTFLAGS='--cfg zcash_unstable="nu7" -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=2147483648 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base' \
+RUSTFLAGS='--cfg zcash_unstable="nu7" --cfg zcash_unstable="nuzsa" -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=2147483648 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base' \
     cargo +"$NIGHTLY" build -Z build-std=panic_abort,std \
     --release --target wasm32-unknown-unknown -p cachet-mint-engine --features threads
 mkdir -p "$OUT_MT"

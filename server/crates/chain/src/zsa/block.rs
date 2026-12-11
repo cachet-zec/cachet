@@ -28,7 +28,7 @@ pub fn assemble_block_hex(
 ) -> Result<String, ChainError> {
     let coinbase_bytes = hex::decode(&template.coinbase_txn.data).map_err(invalid_template)?;
     let coinbase =
-        Transaction::read(coinbase_bytes.as_slice(), BranchId::Nu7).map_err(invalid_template)?;
+        Transaction::read(coinbase_bytes.as_slice(), BranchId::NuZsa).map_err(invalid_template)?;
 
     let mut txs = vec![coinbase];
     txs.extend(transactions);
@@ -41,7 +41,7 @@ pub fn assemble_block_hex(
     };
 
     let auth_data_root = auth_data_root(txs.iter().map(|tx| {
-        if tx.version().has_orchard() || tx.version().has_orchard_zsa() {
+        if tx.version().has_orchard() || tx.version().supports_zsa() {
             <[u8; 32]>::try_from(tx.auth_commitment().as_bytes())
                 .expect("auth commitment is 32 bytes")
         } else {

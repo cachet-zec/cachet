@@ -26,10 +26,10 @@ zcash_proofs = { workspace = true }
 zcash_encoding = { workspace = true }
 zcash_transparent = { workspace = true }
 bip0039 = "0.12.0"
-zip32 = "0.2"
+zip32 = "0.3"
 bridgetree = "0.7.1"
 incrementalmerkletree = "0.8.2"
-zcash_address = "0.12.0"
+zcash_address = "0.13.0"
 nonempty = "0.11.0"
 rand = "0.8.6"
 blake2b_simd = "=1.0.1"

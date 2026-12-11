@@ -1,13 +1,18 @@
 # Vendored orchard (QED-it fork) + signing-parts accessors
 
-Snapshot of `QED-it/orchard` at rev `cf801a5d6701bc128e21678ba0034564af4a2aca`,
-the rev QEDIT's Zebra `zsa1` pins and the public ZSA testnet verifies with.
-`src`, `benches`, `tests`, the manifest and the licences are copied; `book/`
-is left out.
+Snapshot of `QED-it/orchard` at rev `f0d86091e20e32b85f8421f64165ac90324227bc`
+(`zsa1`, orchard 0.15.5), the rev QED-it/librustzcash `zsa1` pins at
+`2709792d` for the vZSA transaction (ADR-005). The public ZSA testnet still
+verifies with `cf801a5d` (v6-ZSA); a vZSA node does not exist yet. `src`, `benches`, `tests`, the manifest and the licences are
+copied; `book/` is left out.
 
 ## The patch
 
-`src/builder.rs`, two blocks marked `CACHET PATCH`, nothing else modified:
+`src/builder.rs`, two blocks marked `CACHET PATCH`, nothing else modified
+(since `e40bdfad` the bundle has no `OrchardPrimitives` type parameter, so
+the second block takes `Bundle<_, V>` and passes the bundle's
+`BundleVersion` on; the patch applies to `f0d86091` unchanged, 85 lines
+lower):
 
 - `SigningParts::ak()` and `SigningParts::alpha()`;
 - on a partially signed bundle (`InProgress<Proof, PartiallyAuthorized>`):

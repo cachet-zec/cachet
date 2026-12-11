@@ -1,5 +1,6 @@
 //! Key structures for Orchard.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use corez::io::{self, Read, Write};
 
@@ -12,6 +13,7 @@ use group::{
     prime::PrimeCurveAffine,
     Curve, GroupEncoding,
 };
+use pasta_curves::glv::{Decomposed, Table};
 use pasta_curves::pallas;
 use rand::RngCore;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
@@ -714,6 +716,12 @@ impl PreparedIncomingViewingKey {
     fn new_inner(ivk: &KeyAgreementPrivateKey) -> Self {
         Self(PreparedNonZeroScalar::new(&ivk.0))
     }
+
+    /// The raw ivk scalar, for the GLV ladder in `pasta_curves::glv` (which
+    /// decomposes the scalar rather than consuming the prepared wNAF form).
+    pub(crate) fn raw_scalar(&self) -> pallas::Scalar {
+        self.0.raw_scalar()
+    }
 }
 
 /// A key that provides the capability to recover outgoing transaction information from
@@ -852,17 +860,81 @@ impl EphemeralPublicKey {
     }
 }
 
+/// What a prepared ephemeral key carries.
+///
+/// Individually-prepared keys carry a `group::Wnaf` window table, consumed by
+/// the per-item multiplication. Batch-prepared keys carry a GLV odd-multiples
+/// window instead (see `pasta_curves::glv`), which is cheaper to build across a
+/// batch (one shared normalization) and cheaper to multiply against (a
+/// shared-doubling ladder over the endomorphism split). Both produce
+/// identical shared secrets.
+#[derive(Clone, Debug)]
+enum PreparedEpkInner {
+    /// A `group::Wnaf` window table.
+    Wnaf(PreparedNonIdentityBase),
+    /// A GLV odd-multiples window, boxed to keep the enum small (512 bytes,
+    /// the same heap-allocation shape as the wNAF table it replaces).
+    Tabled(Box<Table<pallas::Point>>),
+}
+
 /// An Orchard ephemeral public key that has been precomputed for trial decryption.
 #[derive(Clone, Debug)]
-pub struct PreparedEphemeralPublicKey(PreparedNonIdentityBase);
+pub struct PreparedEphemeralPublicKey(PreparedEpkInner);
 
 impl PreparedEphemeralPublicKey {
     pub(crate) fn new(epk: EphemeralPublicKey) -> Self {
-        PreparedEphemeralPublicKey(PreparedNonIdentityBase::new(epk.0))
+        PreparedEphemeralPublicKey(PreparedEpkInner::Wnaf(PreparedNonIdentityBase::new(epk.0)))
+    }
+
+    /// Prepares every ephemeral key in a batch by building its GLV window,
+    /// sharing one batch normalization (a single field inversion) across the
+    /// whole set, where individual preparation pays one inversion per key.
+    /// `None` lanes (ephemeral keys that failed to decode) pass through as
+    /// `None`.
+    pub(crate) fn batch_tabled(
+        epks: Vec<Option<EphemeralPublicKey>>,
+    ) -> Vec<Option<PreparedEphemeralPublicKey>> {
+        let live: Vec<pallas::Point> = epks
+            .iter()
+            .filter_map(|e| e.as_ref().map(|e| *e.0))
+            .collect();
+        let mut tables = Table::<pallas::Point>::batch(&live).into_iter();
+        epks.into_iter()
+            .map(|e| {
+                e.map(|_| {
+                    PreparedEphemeralPublicKey(PreparedEpkInner::Tabled(Box::new(
+                        tables.next().expect("one table per live epk"),
+                    )))
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn agree(&self, ivk: &PreparedIncomingViewingKey) -> SharedSecret {
-        SharedSecret(ka_orchard_prepared(&ivk.0, &self.0))
+        match &self.0 {
+            PreparedEpkInner::Wnaf(base) => SharedSecret(ka_orchard_prepared(&ivk.0, base)),
+            // The product of a non-zero scalar and a non-identity point in the
+            // prime-order Pallas group is non-identity.
+            PreparedEpkInner::Tabled(table) => SharedSecret(
+                NonIdentityPallasPoint::expect_non_identity(table.mul(&ivk.raw_scalar())),
+            ),
+        }
+    }
+
+    /// Like `agree`, but with the viewing key's GLV decomposition
+    /// precomputed. Used by the batched agreement path, which hoists the
+    /// decomposition and digit recoding out of the per-output loop.
+    pub(crate) fn agree_with(
+        &self,
+        ivk: &PreparedIncomingViewingKey,
+        decomposed: &Decomposed<pallas::Point>,
+    ) -> SharedSecret {
+        match &self.0 {
+            PreparedEpkInner::Wnaf(base) => SharedSecret(ka_orchard_prepared(&ivk.0, base)),
+            PreparedEpkInner::Tabled(table) => SharedSecret(
+                NonIdentityPallasPoint::expect_non_identity(table.mul_decomposed(decomposed)),
+            ),
+        }
     }
 }
 
@@ -981,12 +1053,21 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    use ff::PrimeField;
     use proptest::prelude::*;
 
     use super::{
         testing::{arb_diversifier_index, arb_diversifier_key, arb_esk, arb_spending_key},
         *,
     };
+    use crate::{
+        note::{AssetBase, ExtractedNoteCommitment, NoteVersion, RandomSeed, Rho},
+        value::NoteValue,
+        Note,
+    };
+
+    #[cfg(feature = "zsa-issuance")]
+    use crate::issuance::auth::{IssueAuthKey, IssueValidatingKey, ZSASchnorr};
 
     #[test]
     fn spend_validating_key_from_bytes() {
@@ -1033,29 +1114,77 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "zsa-issuance")]
     #[test]
     fn test_vectors() {
-        use {
-            crate::{
-                issuance::auth::{IssueAuthKey, IssueValidatingKey, ZSASchnorr},
-                note::{AssetBase, ExtractedNoteCommitment, RandomSeed, Rho},
-                value::NoteValue,
-                Note,
-            },
-            ff::PrimeField,
-        };
-
-        for tv in crate::test_vectors::keys::TEST_VECTORS {
+        for tv in crate::test_vectors::keys::test_vectors() {
             let sk = SpendingKey::from_bytes(tv.sk).unwrap();
 
             let ask: SpendAuthorizingKey = (&sk).into();
             assert_eq!(<[u8; 32]>::from(&ask.0), tv.ask);
 
-            let isk = IssueAuthKey::<ZSASchnorr>::from_bytes(&tv.isk).unwrap();
+            let ak: SpendValidatingKey = (&ask).into();
+            assert_eq!(<[u8; 32]>::from(ak.0), tv.ak);
+
+            let nk: NullifierDerivingKey = (&sk).into();
+            assert_eq!(nk.0.to_repr(), tv.nk);
+
+            let rivk: CommitIvkRandomness = (&sk).into();
+            assert_eq!(rivk.0.to_repr(), tv.rivk);
+
+            let fvk: FullViewingKey = (&sk).into();
+            assert_eq!(<[u8; 32]>::from(&fvk.ak.0), tv.ak);
+            assert_eq!(fvk.nk().0.to_repr(), tv.nk);
+            assert_eq!(fvk.rivk.0.to_repr(), tv.rivk);
+
+            let external_ivk = fvk.to_ivk(Scope::External);
+            assert_eq!(external_ivk.ivk.0.to_repr(), tv.ivk);
+
+            let diversifier = Diversifier(tv.default_d);
+
+            let addr = fvk.address(diversifier, Scope::External);
+            assert_eq!(&addr.pk_d().to_bytes(), &tv.default_pk_d);
+
+            let rho = Rho::from_bytes(&tv.note_rho).unwrap();
+            let orchard_note = Note::from_parts(
+                addr,
+                NoteValue::from_raw(tv.note_v),
+                AssetBase::zatoshi(),
+                rho,
+                RandomSeed::from_bytes(tv.note_rseed, &rho).unwrap(),
+                NoteVersion::V2,
+            )
+            .unwrap();
+
+            let cmx: ExtractedNoteCommitment = orchard_note.commitment().into();
+            assert_eq!(cmx.to_bytes(), tv.note_cmx);
+
+            assert_eq!(orchard_note.nullifier(&fvk).to_bytes(), tv.note_nf);
+
+            let internal_rivk = fvk.rivk(Scope::Internal);
+            assert_eq!(internal_rivk.0.to_repr(), tv.internal_rivk);
+
+            let internal_ivk = fvk.to_ivk(Scope::Internal);
+            assert_eq!(internal_ivk.ivk.0.to_repr(), tv.internal_ivk);
+            assert_eq!(internal_ivk.dk.0, tv.internal_dk);
+
+            let internal_ovk = fvk.to_ovk(Scope::Internal);
+            assert_eq!(internal_ovk.0, tv.internal_ovk);
+        }
+    }
+
+    #[cfg(feature = "zsa-issuance")]
+    #[test]
+    fn test_vectors_zsa() {
+        for tv in crate::test_vectors::keys_zsa::TEST_VECTORS {
+            let sk = SpendingKey::from_bytes(tv.sk).unwrap();
+
+            let ask: SpendAuthorizingKey = (&sk).into();
+            assert_eq!(<[u8; 32]>::from(&ask.0), tv.ask);
 
             let ak: SpendValidatingKey = (&ask).into();
             assert_eq!(<[u8; 32]>::from(ak.0), tv.ak);
+
+            let isk = IssueAuthKey::<ZSASchnorr>::from_bytes(&tv.isk).unwrap();
 
             let ik = IssueValidatingKey::from(&isk);
             assert_eq!(&ik.encode(), &tv.ik_encoding);
@@ -1080,19 +1209,20 @@ mod tests {
             assert_eq!(&addr.pk_d().to_bytes(), &tv.default_pk_d);
 
             let rho = Rho::from_bytes(&tv.note_rho).unwrap();
-            let note = Note::from_parts(
+            let orchard_note = Note::from_parts(
                 addr,
                 NoteValue::from_raw(tv.note_v),
                 AssetBase::from_bytes(&tv.asset).unwrap(),
                 rho,
                 RandomSeed::from_bytes(tv.note_rseed, &rho).unwrap(),
+                NoteVersion::ZSA,
             )
             .unwrap();
 
-            let cmx: ExtractedNoteCommitment = note.commitment().into();
-            assert_eq!(cmx.to_bytes(), tv.note_cmx);
+            let cmx: ExtractedNoteCommitment = orchard_note.commitment().into();
+            assert_eq!(cmx.to_bytes(), tv.note_cmx_zsa);
 
-            assert_eq!(note.nullifier(&fvk).to_bytes(), tv.note_nf);
+            assert_eq!(orchard_note.nullifier(&fvk).to_bytes(), tv.note_nf);
 
             let internal_rivk = fvk.rivk(Scope::Internal);
             assert_eq!(internal_rivk.0.to_repr(), tv.internal_rivk);

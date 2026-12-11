@@ -36,9 +36,10 @@ balances and transfers stay shielded, as Zcash intends.
 > ships. No mainnet claims are made.
 >
 > A note on names: QEDIT's forks call the upgrade that activates
-> OrchardZSA on their chain `Nu7` (`BranchId::Nu7`,
-> `zcash_unstable="nu7"`), so the code does too. That is not mainnet
-> NU7 (ZIP 259), which activated in November 2026 without ZSA.
+> OrchardZSA on their chain `NuZSA` (`BranchId::NuZsa`,
+> `zcash_unstable="nuzsa"`), so the code does too. It comes after mainnet
+> NU7 (ZIP 259), which activated in November 2026 without ZSA, and has no
+> activation height on any public network.
 
 ## What it does
 
@@ -80,9 +81,9 @@ balances and transfers stay shielded, as Zcash intends.
   zero-knowledge proof in a Web Worker (the ZSA stack compiled to WASM),
   and hands the server nothing but signed bytes to relay. Works on the
   public read-only instance precisely because the instance signs nothing.
-  Proving is threaded and the proving key is cached per session (a
-  30-line vendored patch to zcash_primitives, see
-  [server/vendor/librustzcash](server/vendor/librustzcash/README.md)):
+  Proving is threaded and the proving key is cached per session
+  (zcash_primitives' own per-circuit cache on QEDIT's TX_ZSA line, see
+  [ADR-005](docs/adr/005-zsa-tx-v7.md)):
   on cross-origin-isolated pages the worker proves over up to 8 wasm threads
   and warms the key while the user fills the form — a mint proves and
   signs in a measured 5.6 s, vs 43.4 s for the original single-core
