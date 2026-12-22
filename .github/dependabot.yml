@@ -42,6 +42,12 @@ updates:
         update-types: [version-update:semver-major]
       - dependency-name: "eslint"
         update-types: [version-update:semver-major]
+      # TypeScript 7 changed the compiler API that openapi-typescript (peer
+      # "^5.x") and typescript-eslint (peer "<6.1.0") are built on: client
+      # generation crashes on it. Move by hand once both support it.
+      # https://github.com/openapi-ts/openapi-typescript/issues/2841
+      - dependency-name: "typescript"
+        update-types: [version-update:semver-major]
     groups:
       # Listed first so it wins for these packages: eslint-config-next is
       # pinned to the Next major and eslint to what that config supports.
