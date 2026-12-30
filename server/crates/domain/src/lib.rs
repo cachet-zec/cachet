@@ -99,6 +99,40 @@ fn foreign_json_name(description: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+/// Errors produced by domain validation rules.
+///
+/// These are user-facing by design: every variant message must make sense to
+/// an API consumer without knowledge of protocol internals.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DomainError {
+    #[error("asset description must not be empty")]
+    EmptyAssetDescription,
+
+    #[error("asset description must be at most {max} bytes, got {actual}")]
+    AssetDescriptionTooLong { max: usize, actual: usize },
+
+    #[error("issuance amount must be greater than zero")]
+    ZeroIssuanceAmount,
+
+    #[error("{operation} amount must be greater than zero")]
+    ZeroAmount { operation: &'static str },
+
+    #[error("invalid {kind} identifier: expected {expected} hex characters")]
+    InvalidId { kind: &'static str, expected: usize },
+
+    #[error("recipient must be a shielded address or `account:N`")]
+    InvalidRecipient,
+
+    #[error("invalid metadata: {reason}")]
+    InvalidMetadata { reason: &'static str },
+
+    #[error("batch must contain between 1 and {max} items")]
+    InvalidBatchSize { max: usize },
+
+    #[error("batch contains duplicate asset descriptions")]
+    DuplicateBatchDescription,
+}
+
 #[cfg(test)]
 mod name_tests {
     use super::*;
@@ -180,38 +214,4 @@ mod name_tests {
         assert!(!name.is_empty());
         assert!(name.chars().all(shown_char));
     }
-}
-
-/// Errors produced by domain validation rules.
-///
-/// These are user-facing by design: every variant message must make sense to
-/// an API consumer without knowledge of protocol internals.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum DomainError {
-    #[error("asset description must not be empty")]
-    EmptyAssetDescription,
-
-    #[error("asset description must be at most {max} bytes, got {actual}")]
-    AssetDescriptionTooLong { max: usize, actual: usize },
-
-    #[error("issuance amount must be greater than zero")]
-    ZeroIssuanceAmount,
-
-    #[error("{operation} amount must be greater than zero")]
-    ZeroAmount { operation: &'static str },
-
-    #[error("invalid {kind} identifier: expected {expected} hex characters")]
-    InvalidId { kind: &'static str, expected: usize },
-
-    #[error("recipient must be a shielded address or `account:N`")]
-    InvalidRecipient,
-
-    #[error("invalid metadata: {reason}")]
-    InvalidMetadata { reason: &'static str },
-
-    #[error("batch must contain between 1 and {max} items")]
-    InvalidBatchSize { max: usize },
-
-    #[error("batch contains duplicate asset descriptions")]
-    DuplicateBatchDescription,
 }
